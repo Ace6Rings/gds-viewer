@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GDS Viewer</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+<header>
+  <h1><svg viewBox="0 0 32 32"><path d="M2 9 16 2 30 9 16 16Z" fill="currentColor"/><path d="m2 15 14 7 14-7M2 21l14 7 14-7" fill="none" stroke="currentColor" stroke-width="3"/></svg>GDS Viewer</h1>
+  <div id="file"></div><small id="size"></small>
+  <button id="edit" hidden>Layer map</button>
+  <button class="primary" id="open"><svg viewBox="0 0 20 20"><path d="M10 13V2m-5 5 5-5 5 5M3 12v5h14v-5" stroke="currentColor" stroke-width="1.8" fill="none"/></svg>Import GDS</button>
+  <input hidden id="input" type="file" accept=".gds,.gdsii,.gds2,.strm,.stream,.gz">
+</header>
+<main>
+  <button id="empty" hidden>Drop a GDSII layout here or browse files<small>Files are processed on this computer.</small></button>
+  <iframe title="Interactive 3D chip layout" allowfullscreen hidden></iframe>
+  <div id="drop" hidden>Drop to open layout</div>
+  <aside hidden role="status"><span></span><button aria-label="Dismiss">×</button></aside>
+</main>
+<dialog>
+  <form>
+    <div class="line"><h2>Layer map</h2><button type="button" id="close" aria-label="Close">×</button></div>
+    <label id="cells">Top cell <select id="cell"></select></label>
+    <p></p>
+    <section></section>
+    <footer><button class="primary">Build view</button></footer>
+  </form>
+</dialog>
+</html>

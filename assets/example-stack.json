@@ -1,0 +1,7 @@
+[
+  [22,0,"Active","active"], [30,0,"Poly","poly"],
+  [33,0,"Contact","contact"], [34,0,"Metal 1","lower"],
+  [35,0,"Via 1","via"], [36,0,"Metal 2","metal"],
+  [38,0,"Via 2","via"], [42,0,"Metal 3","upper"],
+  [40,0,"Via 3","via"], [46,0,"Metal 4","top"]
+]

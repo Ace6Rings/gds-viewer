@@ -1,0 +1,651 @@
+(() => {
+  try { document.documentElement.classList.toggle('dark', localStorage.getItem('gds-theme') === 'dark'); } catch {}
+  const themes = document.querySelectorAll('.theme-switch');
+  function setTheme(dark) {
+    document.documentElement.classList.toggle('dark', dark);
+    if (parent !== window) parent.postMessage({dark},location.origin);
+    for (const toggle of themes) {
+      toggle.setAttribute('aria-pressed', dark);
+      toggle.title = dark ? 'Switch to light mode' : 'Switch to dark mode';
+      if (!toggle.querySelector('svg')) toggle.textContent = dark ? 'Light mode' : 'Dark mode';
+    }
+  }
+  setTheme(document.documentElement.classList.contains('dark'));
+  for (const toggle of themes) toggle.onclick = () => {
+    const dark = !document.documentElement.classList.contains('dark');
+    setTheme(dark);
+    try { localStorage.setItem('gds-theme', dark ? 'dark' : 'light'); } catch {}
+  };
+  const die = document.querySelector('.die');
+  const canvas = die.querySelector('canvas');
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  const preview = die.querySelector('img');
+  let detail = new Image();
+  const mode = die.querySelector('.die-mode input');
+  const brightness = die.querySelector('.die-brightness input');
+  function updateBrightness() {
+    const level = brightness.value + '%';
+    canvas.style.setProperty('--brightness', level);
+    brightness.nextElementSibling.textContent = level;
+    brightness.setAttribute('aria-valuetext', level);
+  }
+  if (brightness) {
+    try { brightness.value = localStorage.getItem('gds-brightness') || brightness.defaultValue; } catch {}
+    brightness.oninput = updateBrightness;
+    brightness.onchange = () => {
+      try { localStorage.setItem('gds-brightness', brightness.value); } catch {}
+    };
+    updateBrightness();
+  }
+  const layout = createLayoutRenderer(requestDraw);
+  try { mode.checked = localStorage.getItem('gds-performance') === 'on'; } catch {}
+  const dialog = document.querySelector('#expanded-die');
+  const scaleBar = die.querySelector('.die-scale');
+  const button = action => die.querySelector('[data-action="' + action + '"]');
+  const pointers = new Map();
+  // Scene units are normalized to the longer die dimension.
+  const {width,height} = gdsModel, thickness = 40;
+  const corners = [[0, 0], [width, 0], [width, height], [0, height]];
+  let angle, tilt, zoom, panX, panY, frame;
+  let lightX = 0, lightY = 0;
+
+  function requestDraw() {
+    if (!frame) frame = requestAnimationFrame(draw);
+  }
+
+  const explode = button('explode');
+  const list = die.querySelector('.die-layers');
+  const picker = die.querySelector('.die-picker');
+  const stackView = {angle: .465, tilt: .996};
+  const assembledView = {angle: .245, tilt: .76};
+  const maxZoom = 48;
+  // Keep animation progress independent of the user's layer spacing.
+  let exploded = true, gap = 1, solo = -1, transition;
+  let savedView = {...assembledView, zoom: 1, panX: 0, panY: 0};
+  const customize = button('customize');
+  const options = die.querySelector('#die-options');
+  const spacingControl = options.querySelector('.die-spacing input');
+  const palettes = options.querySelectorAll('.die-palettes button');
+  function setPalette(name) {
+    die.dataset.palette = name;
+    layout.setFinish(name);
+    for (const button of list.querySelectorAll('button')) {
+      const layer = layout.layers[button.value];
+      if (layer) button.style.setProperty('--metal', layer.color);
+    }
+    for (const preset of palettes) {
+      preset.setAttribute('aria-pressed', preset.value === name);
+      if (preset.value === name) options.querySelector('legend span').textContent = preset.textContent;
+    }
+  }
+  function updateSpacing() {
+    const percent = spacingControl.value + '%';
+    spacingControl.previousElementSibling.lastElementChild.textContent = percent;
+    spacingControl.setAttribute('aria-valuetext', percent);
+    requestDraw();
+  }
+  function saveOptions() {
+    try {
+      localStorage.setItem('gds-palette', die.dataset.palette);
+      localStorage.setItem('gds-spacing', spacingControl.value);
+    } catch {}
+  }
+  let palette;
+  try {
+    palette = localStorage.getItem('gds-palette');
+    spacingControl.value = localStorage.getItem('gds-spacing') || spacingControl.defaultValue;
+  } catch {}
+  setPalette([...palettes].some(p => p.value === palette) ? palette : 'original');
+  for (const preset of palettes) {
+    preset.title = preset.textContent;
+    preset.style.setProperty('--swatch', layout.finishes[preset.value].swatch);
+    preset.onclick = () => {
+      setPalette(preset.value);
+      saveOptions();
+    };
+  }
+  spacingControl.oninput = updateSpacing;
+  spacingControl.onchange = saveOptions;
+  button('defaults').onclick = () => {
+    setPalette('original');
+    spacingControl.value = spacingControl.defaultValue;
+    updateSpacing();
+    saveOptions();
+  };
+  function showOptions(open) {
+    togglePicker(false);
+    customize.setAttribute('aria-expanded', open);
+    options.hidden = !open;
+    if (open) button('dismiss').focus({preventScroll:true});
+    else customize.focus({preventScroll:true});
+    requestDraw();
+  }
+  customize.onclick = () => showOptions(true);
+  button('dismiss').onclick = () => showOptions(false);
+  const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+  function smooth(value) {
+    const t = Math.min(1, Math.max(0, value));
+    return t*t*(3-2*t);
+  }
+
+  function togglePicker(open) {
+    if (open && !options.hidden) showOptions(false);
+    list.classList.toggle('open',open);
+    picker.setAttribute('aria-expanded',open);
+  }
+  picker.onclick = () => togglePicker(!list.classList.contains('open'));
+  die.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && !options.hidden) {
+      e.preventDefault();
+      showOptions(false);
+    } else if (e.key === 'Escape' && list.classList.contains('open')) {
+      e.preventDefault();
+      togglePicker(false);
+      picker.focus();
+    }
+  });
+  die.addEventListener('pointerdown',e => {
+    if (!list.contains(e.target) && !picker.contains(e.target)) togglePicker(false);
+  });
+
+  function updateControls() {
+    die.classList.toggle('exploded', exploded);
+    explode.setAttribute('aria-pressed', exploded);
+    explode.querySelector('span').textContent = exploded ? 'Assemble' : 'Explode';
+    explode.title = exploded ? 'Reassemble the die' : 'Separate the GDS layers';
+    list.hidden = picker.hidden = !exploded;
+    spacingControl.closest('label').hidden = !exploded || solo >= 0;
+    const count = layout.layers.filter(layer => layer.visible).length;
+    picker.textContent = solo < 0 ? 'Layers (' + count + ') ▾' : layout.layers[solo].name + ' ▾';
+    for (const b of list.querySelectorAll('button')) {
+      b.setAttribute('aria-pressed', +b.value === solo);
+    }
+  }
+
+  function selectLayer(index) {
+    const keepCamera = solo >= 0 && index >= 0;
+    const top = tilt === 0;
+    transition = null;
+    solo = index;
+    if (keepCamera) requestDraw();
+    else reset(top);
+    togglePicker(false);
+    updateControls();
+  }
+
+  for (let i = layout.layers.length-1; i >= -1; i--) {
+    const layer = layout.layers[i];
+    const row = document.createElement('div');
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.value = i;
+    b.textContent = layer?.name || 'All layers';
+    if (layer) {
+      const check = document.createElement('input');
+      check.type = 'checkbox';
+      check.checked = layer.visible;
+      check.setAttribute('aria-label','Include ' + layer.name);
+      check.title = 'Show ' + layer.name + ' in All layers';
+      check.onchange = () => {
+        stopTransition();
+        layer.visible = check.checked;
+        if (solo >= 0) {
+          solo = -1;
+          reset(tilt === 0);
+        }
+        updateControls();
+        requestDraw();
+      };
+      row.append(check);
+      b.style.setProperty('--metal',layer.color);
+      b.title = 'Isolate ' + layer.name + ' (GDS ' + layer.pair + ')';
+    } else b.title = 'Compare the checked layers';
+    b.onclick = () => selectLayer(solo === i ? -1 : i);
+    row.append(b);
+    list.append(row);
+  }
+  explode.onclick = () => {
+    if (!exploded) savedView = { angle, tilt, zoom, panX, panY };
+    else if (tilt === 0 && solo < 0) savedView = { angle, tilt, zoom, panX, panY };
+    exploded = !exploded;
+    solo = -1;
+    moveTo(exploded ? {...stackView, zoom: 1, panX: 0, panY: 0} : savedView);
+    updateControls();
+  };
+
+  function moveTo(to) {
+    // Follow the short arc even after several rotations.
+    const delta = angle - to.angle;
+    transition = {
+      start: performance.now(),
+      from: {angle: to.angle + Math.atan2(Math.sin(delta), Math.cos(delta)), tilt, zoom, panX, panY, gap},
+      to: {...to, gap: exploded && solo < 0 ? 1 : 0}
+    };
+    requestDraw();
+  }
+
+  function animate() {
+    if (!transition) return;
+    const {start,from,to} = transition;
+    const t = reducedMotion.matches ? 1 : smooth((performance.now()-start)/800);
+    const mix = name => t === 1 ? to[name] : from[name]+(to[name]-from[name])*t;
+    angle = mix('angle');
+    tilt = mix('tilt');
+    zoom = from.zoom * Math.pow(to.zoom / from.zoom, t);
+    panX = zoom * ((1-t)*from.panX/from.zoom + t*to.panX/to.zoom);
+    panY = zoom * ((1-t)*from.panY/from.zoom + t*to.panY/to.zoom);
+    gap = mix('gap');
+    if (t === 1) transition = null;
+    else requestDraw();
+  }
+
+  function stopTransition() {
+    if (!transition) return;
+    ({ angle,tilt,zoom,panX,panY,gap } = transition.to);
+    transition = null;
+  }
+
+  function reset(top = false) {
+    transition = null;
+    gap = exploded && solo < 0 ? 1 : 0;
+    angle = top ? 0 : gap ? stackView.angle : assembledView.angle;
+    tilt = top ? 0 : gap ? stackView.tilt : assembledView.tilt;
+    zoom = 1;
+    panX = panY = 0;
+    requestDraw();
+  }
+
+  // Dicing leaves directional striations and small fractures in the silicon.
+  const edge = document.createElement('canvas');
+  edge.width = 2880;
+  edge.height = 164;
+  const stripes = edge.getContext('2d');
+  const grain = stripes.createImageData(edge.width, edge.height);
+  for (let x = 0; x < edge.width; x++) {
+    const groove = 16 * Math.random() + 32 * Math.random() ** 10;
+    let fracture = 0;
+    for (let y = 0; y < edge.height; y++) {
+      const i = (y * edge.width + x) * 4;
+      if (Math.random() < 0.12) fracture = 26 * Math.random() ** 3;
+      const value = groove + fracture + Math.random() * 20;
+      grain.data[i] = value;
+      grain.data[i + 1] = value * 1.06;
+      grain.data[i + 2] = value * 1.14;
+      grain.data[i + 3] = 255;
+    }
+  }
+  stripes.putImageData(grain, 0, 0);
+
+  function drawWalls(top, drop, scale, dpr) {
+    ctx.save();
+    ctx.beginPath();
+    for (const [x, y] of top) ctx.lineTo(x, y + drop);
+    ctx.closePath();
+    ctx.fillStyle = '#121819';
+    // A broad cast shadow and a narrower, darker contact shadow at the base.
+    const spread = Math.min(30, 42 * scale) * dpr;
+    ctx.shadowColor = 'rgba(16, 25, 33, .37)';
+    ctx.shadowBlur = mode.checked ? 6 : spread;
+    ctx.shadowOffsetY = spread * 0.56;
+    ctx.shadowOffsetX = -spread * 0.3;
+    ctx.fill();
+    if (!mode.checked) {
+      ctx.shadowBlur = spread * 0.24;
+      ctx.shadowOffsetX = 0;
+      ctx.shadowOffsetY = spread * 0.08;
+      ctx.shadowColor = 'rgba(12, 21, 29, .52)';
+      ctx.fill();
+    }
+    ctx.restore();
+
+    for (let i = 0; i < 4; ++i) {
+      const [x, y] = top[i], [nx, ny] = top[(i + 1) % 4];
+      if (nx >= x || drop < 0.01) continue;
+      const length = i % 2 ? height : width;
+      const normalX = (ny - y) / (length * scale * Math.cos(tilt));
+      const normalY = (x - nx) / (length * scale);
+      const brightness = Math.max(0, normalY * 0.65 - normalX * 0.76);
+      ctx.save();
+      ctx.transform(nx - x, ny - y, 0, drop + 0.45, x, y - 0.45);
+      ctx.fillStyle = '#080b10';
+      ctx.fillRect(0, 0, 1, 1);
+      ctx.globalAlpha = 0.35 + 0.65 * brightness;
+      ctx.drawImage(edge, 0, 0, edge.width, edge.height, 0, 0, 1, 1);
+      ctx.globalAlpha = 1;
+      const wall = ctx.createLinearGradient(0, 0, 0, 1);
+      wall.addColorStop(0, '#060811');
+      wall.addColorStop(0.025, '#c9d0c589');
+      wall.addColorStop(0.055, '#12181d');
+      wall.addColorStop(0.11, '#29344722');
+      wall.addColorStop(0.76, '#08091622');
+      wall.addColorStop(1, '#020408ba');
+      ctx.fillStyle = wall;
+      ctx.fillRect(0, 0, 1, 1);
+      if (!mode.checked) {
+        const center = 0.5 + 0.7 * normalX + lightX * 0.28;
+        const shine = ctx.createLinearGradient(center - 0.42, 0, center + 0.42, 0);
+        shine.addColorStop(0, '#9fb8c000');
+        shine.addColorStop(0.5, '#afc4cc30');
+        shine.addColorStop(1, '#88999900');
+        ctx.fillStyle = shine;
+        ctx.fillRect(0, 0, 1, 1);
+      }
+      ctx.restore();
+    }
+  }
+
+  function reflectLight(scale, strength = 1, ctx = canvas.getContext('2d')) {
+    // Resolved metal already carries its own specular highlights.
+    strength *= 0.84 - 0.55 * smooth((scale - 0.75) / 4);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, width, height);
+    ctx.clip();
+    // Orient the lighting in the room, independently of the rotating die.
+    ctx.translate(width / 2, height / 2);
+    ctx.rotate(-angle);
+    const radius = Math.hypot(width, height) / 2;
+    function coat(blend, gradient, opacity = 1) {
+      ctx.globalCompositeOperation = blend;
+      ctx.globalAlpha = opacity * strength;
+      ctx.fillStyle = gradient;
+      ctx.fillRect(-radius, -radius, 2 * radius, 2 * radius);
+    }
+
+    // The apparent colour of the passivation changes with the viewing angle.
+    const shift = 185 * Math.sin(2 * angle) + 230 * (tilt - 0.76) + lightX * 210;
+    const film = ctx.createLinearGradient(-780 + shift, -170, 780 + shift, 170);
+    strength *= layout.finish.reflectionStrength ?? 1;
+    [0,.25,.48,.75,1].forEach((stop,i) => film.addColorStop(stop,layout.finish.reflection[i]));
+    coat('soft-light', film, 0.67);
+    coat('screen', film, 0.07 + 0.24 * (1 - Math.cos(tilt)) ** 4);
+
+    // A broad softbox and a narrow strip light. Colour dodge keeps the
+    // brightest reflections on the metal instead of bleaching the dark gaps.
+    const beam = 330 + lightX * 410 + lightY * 140 + 680 * (0.76 - tilt);
+    const key = ctx.createLinearGradient(beam - 440, -85, beam + 440, 85);
+    key.addColorStop(0, '#beaaff00');
+    key.addColorStop(0.25, '#dac9fc40');
+    key.addColorStop(0.45, '#fff9e985');
+    key.addColorStop(0.54, '#fffdfcab');
+    key.addColorStop(0.68, '#ffdfeb49');
+    key.addColorStop(1, '#cea3db00');
+    coat(mode.checked ? 'screen' : 'color-dodge', key, mode.checked ? 0.43 : 0.54);
+    if (!mode.checked) {
+      coat('screen', key, 0.28);
+      // Low, crosswise reflected light gives the unlit metal contrast
+      // without turning the dark channels between traces white.
+      const fill = ctx.createLinearGradient(-260,-490 + shift,180,440 + shift);
+      fill.addColorStop(0, '#edbb7a30');
+      fill.addColorStop(.24, '#b5f5d456');
+      fill.addColorStop(.44, '#16323944');
+      fill.addColorStop(.62, '#bbe7ff44');
+      fill.addColorStop(.83, '#25313a3d');
+      fill.addColorStop(1, '#facc9552');
+      coat('overlay',fill,0.88);
+      const strip = ctx.createLinearGradient(-640 + shift, -120, -420 + shift, 120);
+      strip.addColorStop(0, '#f8ffdf00');
+      strip.addColorStop(0.5, '#efffcd5c');
+      strip.addColorStop(1, '#c2f6fc00');
+      coat('color-dodge', strip, 0.66);
+    }
+    ctx.restore();
+
+    // A narrow polished perimeter catches the light along the cut edge.
+    const rim = ctx.createLinearGradient(0, 0, width, height);
+    rim.addColorStop(0, '#eeecca8c');
+    rim.addColorStop(0.36, '#eaffffec');
+    rim.addColorStop(0.6, '#ceccec65');
+    rim.addColorStop(1, '#ffffe3ca');
+    ctx.strokeStyle = rim;
+    ctx.lineWidth = Math.max(0.32, 0.9 / scale);
+    ctx.strokeRect(0, 0, width, height);
+  }
+
+  function separation() {
+    return smooth(tilt / .48) * smooth(gap);
+  }
+
+  function margins() {
+    if (die.clientWidth <= 710) {
+      const reserve = !options.hidden && (die.clientHeight < 540 || die.clientWidth > 430);
+      return {left: 0, right: reserve ? 196 : 0};
+    }
+    const side = solo >= 0 ? 1 : separation();
+    return {left: 157 * side, right: options.hidden ? 74 * side : 226};
+  }
+
+  const composite = document.createElement('canvas');
+  function draw() {
+    frame = 0;
+    const w = canvas.clientWidth, h = canvas.clientHeight;
+    if (!w || !h || !preview.naturalWidth) return;
+    animate();
+    // Supersample fine routing on standard screens and bound the framebuffer
+    // size on large displays. Performance mode stays at one pixel per CSS px.
+    const dpr = mode.checked ? 1 : Math.max(1, Math.min(3,
+      Math.max(2, window.devicePixelRatio || 1), Math.sqrt(6000000 / (w*h))));
+    const pw = Math.round(w * dpr), ph = Math.round(h * dpr);
+    if (canvas.width !== pw || canvas.height !== ph) {
+      canvas.width = pw;
+      canvas.height = ph;
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    const c = Math.cos(angle), s = Math.sin(angle);
+    const t = Math.cos(tilt), u = Math.sin(tilt);
+    // Overhead projection is identical in both modes, including framing.
+    const amount = separation();
+    die.classList.toggle('overhead', solo < 0 && amount < .01);
+    list.style.opacity = solo < 0 && die.clientWidth > 710 && !picker.offsetWidth ? amount : 1;
+    const spacing = gap * smooth(tilt / .48) * (1050 / Math.max(1, layout.layers.filter(l => l.role !== 'via').length)) * spacingControl.valueAsNumber / 100;
+    const stack = [];
+    let base = 0;
+    layout.layers.forEach((layer,i) => {
+      if (solo < 0 ? layer.visible : solo === i) {
+        stack.push({layer, z: solo >= 0 ? 0 : base + (stack.length+1)*spacing});
+      }
+      base += layer.thickness;
+    });
+    const depth = solo < 0 ? thickness : 0;
+    const topZ = solo >= 0 ? 1.05 : base + stack.length*spacing;
+    const boxW = Math.abs(c) * width + Math.abs(s) * height;
+    const boxH = (Math.abs(s)*width + Math.abs(c)*height)*t + (depth+topZ)*u;
+    const {left, right} = margins();
+    const narrow = die.clientWidth < 540;
+    const space = w - left - right;
+    const fit = Math.min(space * 0.94 / boxW, (h - (narrow ? 148 : 116)) / boxH);
+    const scale = zoom * Math.max(0.01, Math.min(fit, space * 0.85 / width));
+    const ox = (w + left - right)/2 + panX;
+    const oy = h/2 + panY + (topZ-depth)*u*scale/2 + (narrow ? 12 : 0);
+    const x0 = ox - scale * (c*width - s*height) / 2;
+    const y0 = oy - scale * t * (s*width + c*height) / 2;
+    if (solo < 0) {
+      const top = corners.map(([x,y]) => [
+        x0 + scale*(c*x - s*y), y0 + scale*t*(s*x + c*y)
+      ]);
+      drawWalls(top, depth*u*scale, scale, dpr);
+    }
+    const density = scale*dpr;
+    const defaultStack = solo < 0 && layout.layers.every(l => l.visible === (l.role !== 'via'));
+    const view = { w:pw, h:ph, x:x0*dpr, y:y0*dpr, scale:density, cssScale:scale, width, height,
+      occlusion:spacing ? 1 : 0, c,s,t,u,stack,gap:spacing,solo,zoom,defaultStack,
+      lightX,lightY,lite:mode.checked };
+    function paintBase(target) {
+      if (!detail.src && density > 1.1) {
+        detail.onload = requestDraw;
+        detail.src = mode.checked ? 'lite.webp' : 'detail.webp';
+      }
+      const surface = detail.complete && detail.naturalWidth ? detail : preview;
+      target.drawImage(surface,0,0,width,height);
+    }
+    // Crossfade the opaque films into the combined mask while the layer
+    // spacing collapses. At zero tilt both modes use exactly the same pass.
+    if (solo >= 0 || amount > 0) layout.draw(ctx, view, null, reflectLight);
+    if (solo < 0 && amount < 1) {
+      const blending = amount > 0;
+      if (blending && (composite.width !== pw || composite.height !== ph)) {
+        composite.width = pw;
+        composite.height = ph;
+      }
+      const target = blending ? composite.getContext('2d') : ctx;
+      const flat = blending ? {...view, gap:0, occlusion:0,
+        y:view.y - (topZ-base)*u*density,
+        stack:stack.map(({layer,z},i) => ({layer,z:z-(i+1)*spacing}))} : view;
+      if (blending) target.clearRect(0,0,pw,ph);
+      layout.draw(target, flat, () => paintBase(target), reflectLight);
+      target.save();
+      target.setTransform(density*c,density*s*t,-density*s,density*c*t,flat.x,flat.y-base*u*density);
+      reflectLight(scale, 1, target);
+      target.restore();
+      if (blending) {
+        ctx.save();
+        ctx.resetTransform();
+        ctx.globalAlpha = 1-amount;
+        ctx.drawImage(composite,0,0);
+        ctx.restore();
+      }
+    }
+
+    const physicalScale = scale / gdsModel.umPerUnit;
+    const decade = 10 ** Math.floor(Math.log10(82 / physicalScale));
+    const length = [5,2,1].find(n => n * decade * physicalScale <= 82.001) * decade;
+    scaleBar.style.setProperty('--length', length * physicalScale + 'px');
+    scaleBar.textContent = Number(length.toPrecision(3)) + ' \u00b5m';
+    die.querySelector('output').value = +zoom.toFixed(1) + '×';
+    button('out').disabled = zoom <= 0.5;
+    button('in').disabled = zoom >= maxZoom;
+  }
+
+  function magnify(factor, x = 0, y = 0) {
+    stopTransition();
+    const next = Math.max(0.5, Math.min(maxZoom, zoom * factor));
+    const {left, right} = margins();
+    x -= (left - right) / 2;
+    if (die.clientWidth < 540) y -= 12;
+    panX = x + (panX - x) * next / zoom;
+    panY = y + (panY - y) * next / zoom;
+    zoom = next;
+    requestDraw();
+  }
+
+  function drag(dx, dy, pan) {
+    stopTransition();
+    if (pan) {
+      panX += dx;
+      panY += dy;
+    } else {
+      angle -= dx * 0.008;
+      tilt = Math.max(0, Math.min(1.49, tilt - dy * 0.008));
+    }
+    requestDraw();
+  }
+
+  canvas.oncontextmenu = event => event.preventDefault();
+  canvas.onpointerdown = e => {
+    canvas.setPointerCapture(e.pointerId);
+    pointers.set(e.pointerId, e);
+  };
+  canvas.onlostpointercapture = e => pointers.delete(e.pointerId);
+  canvas.onpointermove = e => {
+    const old = pointers.get(e.pointerId);
+    if (!old) return;
+    pointers.set(e.pointerId, e);
+    const dx = e.clientX - old.clientX, dy = e.clientY - old.clientY;
+    if (pointers.size === 1) {
+      drag(dx, dy, e.shiftKey || e.buttons === 2);
+    } else if (pointers.size === 2) {
+      const other = [...pointers.values()].find(p => p !== e);
+      const dist = p => Math.hypot(p.clientX - other.clientX, p.clientY - other.clientY);
+      magnify(dist(e) / Math.max(1, dist(old)),
+        (old.offsetX + other.offsetX - canvas.clientWidth) / 2,
+        (old.offsetY + other.offsetY - canvas.clientHeight) / 2);
+      drag(dx / 2, dy / 2, true);
+    }
+  };
+  canvas.onpointerleave = () => {
+    lightX = lightY = 0;
+    requestDraw();
+  };
+  canvas.addEventListener('wheel', e => {
+    if ((zoom <= 0.5 && e.deltaY > 0) || (zoom >= maxZoom && e.deltaY < 0)) return;
+    e.preventDefault();
+    const delta = e.deltaY * (e.deltaMode ? 16 : 1);
+    magnify(Math.exp(-delta * 0.002), e.offsetX - canvas.clientWidth / 2,
+      e.offsetY - canvas.clientHeight / 2);
+  }, { passive: false });
+  canvas.onkeydown = e => {
+    const arrows = { ArrowLeft: [-14, 0], ArrowRight: [14, 0], ArrowUp: [0, -14], ArrowDown: [0, 14] };
+    if (Object.hasOwn(arrows, e.key)) drag(...arrows[e.key], e.shiftKey);
+    else if (e.key === '+' || e.key === '=') magnify(1.5);
+    else if (e.key === '-') magnify(1 / 1.5);
+    else if (e.key === 'Home') reset();
+    else return;
+    e.preventDefault();
+  };
+
+  function placeViewer() {
+    if (dialog.open) dialog.close();
+    document.querySelector('#gds').append(die);
+    button('expand').title = 'Expand viewer';
+    button('expand').setAttribute('aria-label', 'Expand viewer');
+  }
+
+  button('reset').onclick = () => moveTo({
+    ...(exploded && solo < 0 ? stackView : assembledView),
+    zoom: 1, panX: 0, panY: 0
+  });
+  button('top').onclick = () => moveTo({angle: 0, tilt: 0, zoom: 1, panX: 0, panY: 0});
+  button('in').onclick = () => magnify(1.5);
+  button('out').onclick = () => magnify(1 / 1.5);
+  document.addEventListener('fullscreenchange', () => {
+    const full = document.fullscreenElement === die;
+    die.classList.toggle('full',full);
+    const label = full ? 'Close viewer' : 'Expand viewer';
+    button('expand').title = label;
+    button('expand').setAttribute('aria-label',label);
+  });
+  button('expand').onclick = async () => {
+    if (document.fullscreenElement === die) return document.exitFullscreen();
+    if (document.fullscreenEnabled && die.requestFullscreen) {
+      try { await die.requestFullscreen(); return; } catch {}
+    }
+    if (dialog.open) return dialog.close();
+    // Keep the document height stable while the viewer lives in the dialog.
+    die.parentElement.style.minHeight = die.offsetHeight + 'px';
+    dialog.append(die);
+    dialog.showModal();
+    button('expand').title = 'Close viewer';
+    button('expand').setAttribute('aria-label', 'Close viewer');
+    canvas.focus();
+  };
+  dialog.onclose = () => {
+    document.querySelector('#gds').style.minHeight = '';
+
+    placeViewer();
+    button('expand').focus({ preventScroll: true });
+  };
+
+  mode.onchange = () => {
+    try { localStorage.setItem('gds-performance', mode.checked ? 'on' : 'off'); } catch {}
+    lightX = lightY = 0;
+    layout.clear();
+    detail.removeAttribute('src');
+    detail = new Image();
+    requestDraw();
+  };
+  function start() {
+    preview.hidden = true;
+    die.querySelectorAll(':scope > [hidden]:not(img)').forEach(el => el.hidden = false);
+    updateSpacing();
+    updateControls();
+    placeViewer();
+    new ResizeObserver(requestDraw).observe(canvas);
+    reset();
+  }
+  if (preview.complete && preview.naturalWidth) start();
+  else preview.onload = start;
+})();

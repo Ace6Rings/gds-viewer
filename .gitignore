@@ -1,0 +1,11 @@
+.deps/
+__pycache__/
+demo/
+*.gds
+*.gds.gz
+*.log
+/desktop.png
+/full.png
+/mobile.png
+/sample.png
+/real.png

@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{TITLE}} | 3D GDS</title>
+  <link rel="stylesheet" href="die.css">
+  <script defer src="model.js"></script>
+  <script defer src="prisms.js"></script>
+  <script defer src="layout.js"></script>
+  <script defer src="die.js"></script>
+</head>
+<body>
+<div id="gds">
+          <figure class="die" aria-label="{{TITLE}} interactive 3D GDS viewer">
+            <img src="preview.webp" alt="{{TITLE}} die layout" />
+            <canvas hidden tabindex="0" aria-label="{{TITLE}} die. Use arrow keys to rotate, Shift and arrows to pan, plus or minus to zoom, and Home to reset."></canvas>
+            <figcaption>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="1"/><path d="M9 9h6v6H9zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/></svg>
+              {{TITLE}} <span> / 3D GDS</span>
+            </figcaption>
+            <div class="die-settings" hidden>
+              <label class="die-mode" title="Performance mode">
+                <input type="checkbox" role="switch" aria-label="Performance mode" /> <span>Performance mode</span>
+              </label>
+              <label class="die-brightness" title="Die brightness">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>
+                <input type="range" min="30" max="140" value="85" aria-label="Brightness" />
+                <span>85%</span>
+              </label>
+              <button type="button" class="theme-switch" aria-label="Dark mode" aria-pressed="false" title="Dark mode">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.8 14A9 9 0 0 1 10 3.2 9 9 0 1 0 20.8 14Z"/></svg>
+              </button>
+            </div>
+            <div class="die-tools" hidden>
+              <button type="button" data-action="explode" aria-pressed="false" title="Separate the GDS layers">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/></svg>
+                <span>Explode</span>
+              </button>
+              <button type="button" data-action="top" aria-label="Top view" title="Top view">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11h18v10H3zM12 2v6m-3-3 3 3 3-3"/></svg>
+              </button>
+              <button type="button" data-action="reset" aria-label="Reset view" title="Reset view">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10a8 8 0 1 1 1 7M4 4v6h6"/></svg>
+              </button>
+              <button type="button" data-action="expand" aria-label="Expand viewer" title="Expand viewer">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6"/></svg>
+              </button>
+            </div>
+            <button class="die-picker" type="button" aria-expanded="false" aria-controls="layer-list" hidden>Layers</button>
+            <nav class="die-layers" id="layer-list" aria-label="Layer visibility and isolation" hidden></nav>
+            <div class="die-custom" hidden>
+              <button type="button" data-action="customize" aria-expanded="false" aria-controls="die-options">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h4m4 0h10M3 17h10m4 0h4"/><circle cx="9" cy="7" r="2"/><circle cx="15" cy="17" r="2"/></svg>
+                Customize
+              </button>
+              <section id="die-options" aria-label="Customize viewer" hidden>
+                <div class="die-options-heading">Customize
+                  <button type="button" data-action="dismiss" aria-label="Close customization">×</button>
+                </div>
+                <fieldset class="die-palettes">
+                  <legend>Color scheme <span></span></legend>
+                  <div>
+                    <button type="button" value="original">Original</button>
+                    <button type="button" value="blue">Blue</button>
+                    <button type="button" value="red">Red</button>
+                    <button type="button" value="pink">Pink</button>
+                  </div>
+                </fieldset>
+                <label class="die-spacing">
+                  <span>Layer spacing <span>100%</span></span>
+                  <input type="range" min="10" max="300" step="5" value="100" aria-label="Layer spacing" />
+                </label>
+                <button type="button" data-action="defaults">Restore defaults</button>
+              </section>
+            </div>
+            <div class="die-scale" hidden></div>
+            <div class="die-help" hidden>
+              <span>Drag to rotate · Scroll to zoom · Shift-drag to pan</span>
+              <span>Drag to rotate · Pinch to zoom</span>
+            </div>
+            <div class="die-zoom" hidden>
+              <button type="button" data-action="out" aria-label="Zoom out">−</button>
+              <output aria-label="Zoom">1×</output>
+              <button type="button" data-action="in" aria-label="Zoom in">+</button>
+            </div>
+          </figure>
+        </div>
+        <dialog id="expanded-die" aria-label="{{TITLE}} 3D GDS viewer"></dialog>
+</body>
+</html>
