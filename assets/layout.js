@@ -6,18 +6,29 @@ function createLayoutRenderer(redraw) {
     ...spec, index, id:index, visible:spec.role !== 'via',
     overview: Float32Array.from(gdsModel.overview[index], n => n * gdsModel.unit)
   }));
-  for (const layer of layers) {
-    const vertices = [];
-    const t = layer.triangles || [], e = layer.edges || [];
-    for (let i=0;i<t.length;i+=2) vertices.push(t[i]*gdsModel.unit,t[i+1]*gdsModel.unit,1);
+  function makeMesh(layer,t,e,x=0,y=0) {
+    layer.capLength = t.length*1.5;
+    const vertices = new Float32Array(layer.capLength+e.length*4.5);
+    let pos=0;
+    function vertex(points,i,z) {
+      vertices[pos++]=x+points[i]*gdsModel.unit;
+      vertices[pos++]=y+points[i+1]*gdsModel.unit;
+      vertices[pos++]=z;
+    }
+    for (let i=0;i<t.length;i+=2) vertex(t,i,1);
     for (let i=0;i<e.length;i+=4) {
       for (const k of [0,1,2,2,1,3]) {
         const j=i+2*(k&1);
-        vertices.push(e[j]*gdsModel.unit,e[j+1]*gdsModel.unit,k>>1);
+        vertex(e,j,k>>1);
       }
     }
-    layer.mesh = new Float32Array(vertices);
+    layer.mesh = vertices;
   }
+  for (const layer of layers) {
+    makeMesh(layer,layer.triangles || [],layer.edges || []);
+    layer.triangles = layer.edges = null;
+  }
+  gdsModel.layers = gdsModel.overview = null;
   // Film colors are independent so the metal remains distinct at any zoom.
   const finishes = {
     original: {
@@ -58,18 +69,23 @@ function createLayoutRenderer(redraw) {
     }
   };
   let finish = finishes.original;
-  function setFinish(name) {
+  function setFinish(name, goldIndex) {
+    // Swap only the finishes. Geometry, thickness and visibility stay with each layer.
+    const top = layers.at(-1);
+    const gold = layers[goldIndex] ?? top;
     finish = finishes[name];
     layers.forEach(layer => {
-      const i = layer.material;
-      layer.color = finish.metals?.[i] ?? layer.metal;
+      const style = layer === gold ? top : layer === top ? gold : layer;
+      layer.recolored = style !== layer;
+      const i = style.material;
+      layer.color = finish.metals?.[i] ?? style.metal;
       layer.tint = layer.color.slice(1).match(/../g).map(x => parseInt(x,16)/255);
       // Give the buried masks a common undertone while leaving exposed
       // traces and their highlights in the full metal color.
       layer.ink = finish.inkBase
         ? '#' + layer.tint.map((value,k) => Math.round(.72*value*255 + .28*finish.inkBase[k])
             .toString(16).padStart(2,'0')).join('')
-        : finish.metals?.[i] ?? layer.pigment;
+        : finish.metals?.[i] ?? style.pigment;
     });
     redraw();
   }
@@ -93,14 +109,33 @@ function createLayoutRenderer(redraw) {
     return source;
   }
 
-  async function unpack(data, x, y) {
-    const bytes = Uint8Array.from(atob(data), c => c.charCodeAt(0));
-    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate'));
+  async function unpack(index, x, y) {
+    let compressed;
+    if (gdsModel.streamed) {
+      const response = await fetch('tiles/'+index+'.bin');
+      if (!response.ok) throw Error('Missing layout tile '+index);
+      compressed = response.body;
+    } else {
+      const data = (await loadLayout())[index];
+      compressed = new Blob([Uint8Array.from(atob(data), c => c.charCodeAt(0))]).stream();
+    }
+    const stream = compressed.pipeThrough(new DecompressionStream('deflate'));
     const buffer = await new Response(stream).arrayBuffer();
     const layers = [];
     // Per layer: rectangle count followed by four uint32 arrays.
     // X and Y are delta-coded in the original database grid.
     for (let pos = 0; pos < buffer.byteLength;) {
+      const entry = {};
+      if (gdsModel.progressive) {
+        const [caps,edges] = new Uint32Array(buffer,pos,2);
+        pos += 8;
+        if (caps) {
+          makeMesh(entry,new Int32Array(buffer,pos,caps),
+                   new Int32Array(buffer,pos+4*caps,edges),x,y);
+          entry.clip = [x,y,x+size,y+size];
+        }
+        pos += (caps+edges)*4;
+      }
       const count = new DataView(buffer).getUint32(pos, true);
       const coords = new Uint32Array(buffer, pos + 4, count * 4);
       for (let i = 1; i < count; i++) {
@@ -114,7 +149,8 @@ function createLayoutRenderer(redraw) {
         rects[i*4+2] = coords[2*count+i] * unit;
         rects[i*4+3] = coords[3*count+i] * unit;
       }
-      layers.push(rects);
+      entry.rects=rects;
+      layers.push(entry);
       pos += 4 + coords.byteLength;
     }
     return layers;
@@ -137,28 +173,113 @@ function createLayoutRenderer(redraw) {
     return t*t*(3 - 2*t);
   }
 
-  function tileAt(x, y) {
-    const i = y*columns+x;
-    if (!tiles.has(i)) {
-      const tile = {};
-      tiles.set(i, tile);
-      loadLayout().then(packed => unpack(packed[i], x*size, y*size)).then(data => {
-        tile.data = data;
-        tile.ready = performance.now();
+  // Render the current field of view as a single set of sharp masks. Only
+  // the newest camera position waits behind an active raster request.
+  let desired, snapshot, fetching = false, timer, failedKey;
+  function requestViewport(v) {
+    if (!gdsModel.viewport) return;
+    const windows = [];
+    let covered = !!snapshot;
+    if (v.zoom > 1 && v.scale > 1.4) {
+      const tiled = v.stack.filter(item => item.layer.tiled);
+      const limit = Math.min(3200,Math.floor(Math.sqrt(60000000/Math.max(1,tiled.length))));
+      for (const {layer,z} of tiled) {
+        const box = boundsAt(v,layer,v.gap ? z : 0);
+        const left = Math.max(0,box.left), top = Math.max(0,box.top);
+        const right = Math.min(v.width,box.right), bottom = Math.min(v.height,box.bottom);
+        if (right<=left || bottom<=top) continue;
+        // Keep the preceding sharp image during zoom and small pans.
+        const old = snapshot?.masks.get(layer.index)?.rect;
+        if (!old || old[0]>left || old[1]>top || old[0]+old[2]<right || old[1]+old[3]<bottom)
+          covered = false;
+        const pad = 64/v.cssScale;
+        const x = Math.max(0,Math.floor((left-pad)/unit));
+        const y = Math.max(0,Math.floor((top-pad)/unit));
+        const w = Math.min(right+pad,v.width)/unit-x;
+        const h = Math.min(bottom+pad,v.height)/unit-y;
+        if (w<=0 || h<=0) continue;
+        const step = Math.max(1,Math.ceil(Math.max(w,h)/limit),Math.floor(.65/(v.scale*unit)));
+        windows.push([layer.index,x,y,step,Math.ceil(w/step),Math.ceil(h/step)]);
+      }
+    }
+    const key = windows.length ? JSON.stringify(windows) : null;
+    if (key !== desired) {
+      desired = key;
+      clearTimeout(timer);
+      if (key && key !== snapshot?.key) timer = setTimeout(fetchViewport,65);
+    }
+    v.viewportReady = !!key && snapshot?.key === key;
+    v.masks = key && (covered || v.viewportReady) ? snapshot.masks : null;
+  }
+
+  async function fetchViewport() {
+    const key = desired;
+    if (!key || fetching || key === snapshot?.key || key === failedKey) return;
+    fetching = true;
+    try {
+      const response = await fetch('viewport',{method:'POST',headers:{'X-GDS':'local'},body:key});
+      if (!response.ok) throw Error('Viewport status '+response.status);
+      const buffer = await response.arrayBuffer();
+      if (desired !== key) return;
+      const view = new DataView(buffer);
+      const masks = new Map();
+      let pos = 0;
+      await Promise.all(JSON.parse(key).map(async ([index,x,y,step,w,h]) => {
+        const length = view.getUint32(pos,true);
+        pos += 4;
+        const image = new Blob([new Uint8Array(buffer,pos,length)],{type:'image/png'});
+        pos += length;
+        const bitmap = await createImageBitmap(image);
+        const mask = document.createElement('canvas');
+        mask.width = w;
+        mask.height = h;
+        mask.getContext('2d').drawImage(bitmap,0,0);
+        bitmap.close();
+        masks.set(index,{mask,rect:[x*unit,y*unit,w*step*unit,h*step*unit]});
+      }));
+      if (key === desired) {
+        snapshot = {key,masks};
         redraw();
-      }).catch(error => {
-        if (!sourceFailed) console.warn('Using filtered layout masks', error);
-        sourceFailed = true;
+      }
+    } catch (error) {
+      failedKey = key;
+      console.warn('Using overview until geometry is ready',error);
+    } finally {
+      fetching = false;
+      if (desired !== key) fetchViewport();
+    }
+  }
+
+  let inflight=0, cacheBytes=0, epoch=0, queue=[];
+  const maxBytes=256*1024*1024;
+  function pump() {
+    // Reserve a localhost connection for the viewport and replace queued
+    // work on every camera change. Tile completions do not repaint the die.
+    while (inflight < 5 && queue.length) {
+      const i = queue.pop();
+      if (tiles.has(i)) continue;
+      const tile = {used:epoch};
+      tiles.set(i,tile);
+      inflight++;
+      unpack(i,(i%columns)*size,Math.floor(i/columns)*size).then(data=>{
+        if (tiles.get(i)!==tile) return;
+        tile.data=data;
+        tile.bytes=data.reduce((sum,layer)=>sum+layer.rects.byteLength+(layer.mesh?.byteLength||0),0);
+        cacheBytes+=tile.bytes;
+      }).catch(error=>{
+        tile.failed=true;
+        console.warn('Using the mask for tile '+i,error);
+      }).finally(()=>{
+        inflight--;
+        pump();
+        if (!queue.length && !inflight) redraw();
       });
     }
-    return tiles.get(i);
   }
-  let sourceFailed = false;
 
-  // Interpolate over several zoom steps. Smooth the time response as well
-  // so button zooms, camera changes and asynchronous tile arrivals never
-  // replace the complete surface in a single frame.
+  // Interpolate relief over several zoom steps.
   function geometry(v) {
+    epoch++;
     const now = performance.now();
     const elapsed = Math.max(1,now-lastFrame);
     lastFrame = now;
@@ -175,36 +296,66 @@ function createLayoutRenderer(redraw) {
     if (Math.abs(lift-relief) < .003) relief = lift;
     else redraw();
 
-    const batches = [];
+    requestViewport(v);
+    const batches = [], detail = [];
+    const missing = new Map();
+    let complete = true;
     for (const {layer,z} of v.stack) {
       // Large features stay solid, including all of the gold top metal.
       if (layer.mesh.length && (layer.role==='top' || blend))
-        batches.push({layer,z,data:layer.mesh,mesh:true,opacity:layer.role==='top'?1:blend,relief:layer.role==='top'?1:relief});
+        batches.push({layer,z,data:layer.mesh,mesh:true,capLength:layer.capLength,opacity:layer.role==='top'?1:blend,relief:layer.role==='top'?1:relief});
       if (layer.overview.length) batches.push({layer,z,data:layer.overview,opacity:1});
-      if (layer.role === 'top' || !window.DecompressionStream || sourceFailed ||
+      if ((layer.role === 'top' && !layer.tiled) || !window.DecompressionStream ||
           density < (v.lite ? 3.5 : 1.2)) continue;
       const box = boundsAt(v,layer,z);
       const x0 = Math.max(0, Math.floor(box.left/size));
       const y0 = Math.max(0, Math.floor(box.top/size));
       const x1 = Math.min(columns, Math.ceil(box.right/size));
       const y1 = Math.min(rows, Math.ceil(box.bottom/size));
-      for (let y=y0; y<y1; y++) {
-        for (let x=x0; x<x1; x++) {
-          const tile = tileAt(x,y);
-          if (!tile.data || !blend) continue;
-          const data = tile.data[layer.index];
-          if (!data.length) continue;
-          const fade = reducedMotion.matches ? 1 : smoothstep(0,320,now-tile.ready);
-          if (fade < 1) redraw();
-          batches.push({layer,z,data,opacity:blend*fade,relief:relief*fade});
+      for (let y=y0;y<y1;y++) {
+        for (let x=x0;x<x1;x++) {
+          const index = y*columns+x;
+          const tile = tiles.get(index);
+          if (!tile) {
+            const d = (2*x+1-x0-x1)**2+(2*y+1-y0-y1)**2;
+            missing.set(index,Math.min(d,missing.get(index) ?? Infinity));
+            complete = false;
+            continue;
+          }
+          tile.used = epoch;
+          if (!tile.data) {
+            if (!tile.failed) complete = false;
+            continue;
+          }
+          if (!blend || !complete) continue;
+          const {rects,mesh,capLength,clip} = tile.data[layer.index];
+          const batch={layer,z,opacity:blend,relief};
+          if(rects.length) detail.push({...batch,data:rects});
+          if(mesh) detail.push({...batch,data:mesh,mesh:true,clip,capLength});
         }
+      }
+    }
+    queue = [...missing.keys()].sort((a,b)=>missing.get(b)-missing.get(a));
+    pump();
+    // Publish all visible prisms together, including in the software renderer.
+    v.meshReady = complete && detail.length > 0;
+    if (v.meshReady) {
+      for (const batch of detail) batches.push(batch);
+      batches.sort((a,b)=>a.layer.index-b.layer.index);
+    }
+    if(cacheBytes>maxBytes) {
+      for(const [index,tile] of tiles) {
+        if(cacheBytes<=maxBytes) break;
+        if(!tile.data || tile.used===epoch) continue;
+        cacheBytes-=tile.bytes;
+        tiles.delete(index);
       }
     }
     return batches;
   }
 
   function maskReady(layer) {
-    if (layer.role === 'top') return true;
+    if (layer.role === 'top' && !layer.tiled) return true;
     if (!layer.mask) {
       const mask = new Image();
       mask.onload = redraw;
@@ -215,7 +366,7 @@ function createLayoutRenderer(redraw) {
       if (!layer.mask.complete || !layer.mask.naturalWidth) return false;
       // The original WebP is already colored. Allocate a mutable copy only
       // when the user switches finishes, then reuse its exact alpha mask.
-      if (!finish.metals) return true;
+      if (!finish.metals && !layer.recolored) return true;
       const mask = document.createElement('canvas');
       mask.width = layer.mask.naturalWidth;
       mask.height = layer.mask.naturalHeight;
@@ -233,11 +384,25 @@ function createLayoutRenderer(redraw) {
   }
 
   function coating(ctx, v, layer, separate) {
-    if (layer.role === 'top') return;
+    if (layer.role === 'top' && !layer.tiled) return;
     const sparse = layer.role === 'contact' || layer.role === 'via';
     const opacity = separate ? (sparse ? .96 : .85) : layer.opacity;
     ctx.globalAlpha = opacity;
-    if (maskReady(layer)) ctx.drawImage(layer.mask, 0,0,v.width,v.height);
+    const region = v.masks?.get(layer.index);
+    if (region) {
+      if (region.ink !== layer.ink) {
+        const ink = region.mask.getContext('2d');
+        ink.globalCompositeOperation = 'source-in';
+        ink.fillStyle = region.ink = layer.ink;
+        ink.fillRect(0,0,region.mask.width,region.mask.height);
+      }
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0,0,v.width,v.height);
+      ctx.clip();
+      ctx.drawImage(region.mask,...region.rect);
+      ctx.restore();
+    } else if (maskReady(layer)) ctx.drawImage(layer.mask, 0,0,v.width,v.height);
     ctx.globalAlpha = 1;
   }
 
@@ -288,7 +453,7 @@ function createLayoutRenderer(redraw) {
   // Orthographic fallback for browsers without WebGL2. Within a layer all
   // prisms share the same two Z planes, so caps occlude the vertical faces.
   function software(ctx, v, batches) {
-    for (const {layer, z, data, opacity, relief=1} of batches) {
+    for (const {layer, z, data, opacity, relief=1,mesh,capLength,clip} of batches) {
       ctx.globalAlpha = opacity;
       const caps = new Path2D(), sides = new Path2D(), ends = new Path2D();
       const height = layer.thickness * (.08+.92*relief);
@@ -301,9 +466,9 @@ function createLayoutRenderer(redraw) {
         path.lineTo(x+bx,y+by);
         path.closePath();
       }
-      if (data === layer.mesh) {
+      if (mesh) {
         for(let i=0;i<data.length;i+=9){
-          const path = i < layer.triangles.length*1.5 ? caps : sides;
+          const path = i < capLength ? caps : sides;
           for(let j=i;j<i+9;j+=3){
             const x=data[j]+bx*(1-data[j+2]), y=data[j+1]+by*(1-data[j+2]);
             if(j===i) path.moveTo(x,y); else path.lineTo(x,y);
@@ -317,6 +482,12 @@ function createLayoutRenderer(redraw) {
         face(ends,x,v.c>0 ? y+h : y,w,0);
       }
       transform(ctx, v, z+height);
+      if(clip){
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(clip[0],clip[1],size,size);
+        ctx.clip();
+      }
       ctx.fillStyle = '#25323b';
       ctx.fill(sides);
       ctx.fillStyle = '#544b3b';
@@ -329,18 +500,23 @@ function createLayoutRenderer(redraw) {
       metal.addColorStop(1,layer.color);
       ctx.fillStyle = metal;
       ctx.fill(caps);
+      if(clip) ctx.restore();
     }
     ctx.globalAlpha = 1;
   }
 
   function clear() {
+    queue = [];
+    desired = snapshot = failedKey = null;
     tiles.clear();
+    cacheBytes=0;
     blend = relief = 0;
   }
 
   function draw(ctx, v, paintBase, reflect) {
     const separate = v.gap > 0 || v.solo >= 0;
     const batches = geometry(v);
+    if (v.masks) v.defaultStack = false;
     ctx.save();
     ctx.resetTransform();
     if (v.solo < 0) {

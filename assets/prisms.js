@@ -51,6 +51,7 @@ function createPrisms() {
     flat in vec2 size;
     uniform vec4 spin;
     uniform vec2 center;
+    uniform vec4 clipBox;
     uniform vec3 tint;
     uniform vec3 lightLeft, lightRight;
     uniform vec2 light;
@@ -63,6 +64,7 @@ function createPrisms() {
       return exp(-d*d);
     }
     void main() {
+      if (point.x<clipBox.x || point.y<clipBox.y || point.x>=clipBox.z || point.y>=clipBox.w) discard;
       vec2 p = mat2(spin.x,spin.y,-spin.y,spin.x) * (point.xy - center);
       vec3 normal = normalize(cross(dFdy(point), dFdx(point)));
       vec3 eye = vec3(spin.y*spin.w, spin.x*spin.w, spin.z);
@@ -101,7 +103,7 @@ function createPrisms() {
   if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(program));
   gl.useProgram(program);
   const uniforms = {};
-  for (const name of ['polygonMesh','depthLimit','center','spin','viewport','stack','light','tint','opacity','relief','lightLeft','lightRight']) {
+  for (const name of ['clipBox','polygonMesh','depthLimit','center','spin','viewport','stack','light','tint','opacity','relief','lightLeft','lightRight']) {
     uniforms[name] = gl.getUniformLocation(program, name);
   }
   const rects = gl.createBuffer();
@@ -126,6 +128,8 @@ function createPrisms() {
       gl.viewport(0, 0, v.w, v.h);
     }
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    const full = [-1,-1,v.width+1,v.height+1];
+    gl.uniform4fv(uniforms.clipBox,full);
     const zMax = Math.max(0,...v.stack.map(({z,layer}) => z + layer.thickness));
     gl.uniform1f(uniforms.depthLimit, Math.hypot(v.width,v.height,zMax) + 5);
     gl.uniform2f(uniforms.center,v.width/2,v.height/2);
@@ -145,7 +149,8 @@ function createPrisms() {
       }
       gl.colorMask(true,true,true,true);
     }
-    for (const { layer, z, data, mesh, opacity, relief=1 } of batches) {
+    for (const { layer, z, data, mesh, opacity, relief=1, clip } of batches) {
+      gl.uniform4fv(uniforms.clipBox,clip||full);
       gl.uniform3f(uniforms.stack, v.scale, z, layer.thickness*(.08+.92*relief));
       gl.uniform1f(uniforms.opacity,opacity);
       gl.uniform1f(uniforms.relief,relief);

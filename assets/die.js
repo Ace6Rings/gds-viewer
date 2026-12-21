@@ -40,6 +40,42 @@
     updateBrightness();
   }
   const layout = createLayoutRenderer(requestDraw);
+  let refined = false;
+  function quality(message) {
+    if(parent!==window) parent.postMessage({quality:message},location.origin);
+  }
+  async function watchQuality() {
+    let loaded=0;
+    while(true) {
+      const res=await fetch('quality');
+      if(!res.ok) throw Error('Could not read refinement status');
+      const state=await res.json();
+      while(loaded<state.layers) {
+        const layer=layout.layers[loaded];
+        const image=new Image();
+        image.src='fine/'+loaded+'.webp';
+        await image.decode();
+        layer.mask=image;
+        layer.maskInk=null;
+        loaded++;
+        requestDraw();
+      }
+      if(state.done) {
+        refined=true;
+        quality('');
+        requestDraw();
+        return;
+      }
+      if(state.error) throw Error(state.error);
+      if(state.stopped) { quality('Overview'); return; }
+      quality('Refining · '+loaded+'/'+layout.layers.length);
+      await new Promise(resolve=>setTimeout(resolve,1500));
+    }
+  }
+  if(gdsModel.progressive) watchQuality().catch(error=>{
+    quality('Overview');
+    console.warn('Keeping overview masks',error);
+  });
   try { mode.checked = localStorage.getItem('gds-performance') === 'on'; } catch {}
   const dialog = document.querySelector('#expanded-die');
   const scaleBar = die.querySelector('.die-scale');
@@ -48,8 +84,8 @@
   // Scene units are normalized to the longer die dimension.
   const {width,height} = gdsModel, thickness = 40;
   const corners = [[0, 0], [width, 0], [width, height], [0, height]];
-  let angle, tilt, zoom, panX, panY, frame;
-  let lightX = 0, lightY = 0;
+  let angle, tilt, fitAngle, fitTilt, zoom, panX, panY, frame;
+  const lightX = 0, lightY = 0;
 
   function requestDraw() {
     if (!frame) frame = requestAnimationFrame(draw);
@@ -68,9 +104,20 @@
   const options = die.querySelector('#die-options');
   const spacingControl = options.querySelector('.die-spacing input');
   const palettes = options.querySelectorAll('.die-palettes button');
+  const goldLabel = document.createElement('label');
+  goldLabel.className = 'die-gold';
+  goldLabel.textContent = 'Gold layer';
+  const gold = document.createElement('select');
+  for (const layer of [...layout.layers].reverse()) {
+    gold.add(new Option(layer.name + ' · ' + layer.pair, layer.index));
+  }
+  goldLabel.append(gold);
+  options.querySelector('.die-options-heading').after(goldLabel);
+  gold.onchange = () => setPalette(die.dataset.palette);
+
   function setPalette(name) {
     die.dataset.palette = name;
-    layout.setFinish(name);
+    layout.setFinish(name, +gold.value);
     for (const button of list.querySelectorAll('button')) {
       const layer = layout.layers[button.value];
       if (layer) button.style.setProperty('--metal', layer.color);
@@ -109,6 +156,7 @@
   spacingControl.oninput = updateSpacing;
   spacingControl.onchange = saveOptions;
   button('defaults').onclick = () => {
+    gold.selectedIndex = 0;
     setPalette('original');
     spacingControl.value = spacingControl.defaultValue;
     updateSpacing();
@@ -206,6 +254,7 @@
     row.append(b);
     list.append(row);
   }
+
   explode.onclick = () => {
     if (!exploded) savedView = { angle, tilt, zoom, panX, panY };
     else if (tilt === 0 && solo < 0) savedView = { angle, tilt, zoom, panX, panY };
@@ -218,10 +267,17 @@
   function moveTo(to) {
     // Follow the short arc even after several rotations.
     const delta = angle - to.angle;
+    const fitDelta = fitAngle - to.angle;
     transition = {
       start: performance.now(),
-      from: {angle: to.angle + Math.atan2(Math.sin(delta), Math.cos(delta)), tilt, zoom, panX, panY, gap},
-      to: {...to, gap: exploded && solo < 0 ? 1 : 0}
+      from: {
+        angle: to.angle + Math.atan2(Math.sin(delta), Math.cos(delta)),
+        tilt,
+        fitAngle: to.angle + Math.atan2(Math.sin(fitDelta), Math.cos(fitDelta)),
+        fitTilt,
+        zoom, panX, panY, gap
+      },
+      to: {...to, fitAngle: to.angle, fitTilt: to.tilt, gap: exploded && solo < 0 ? 1 : 0}
     };
     requestDraw();
   }
@@ -233,6 +289,8 @@
     const mix = name => t === 1 ? to[name] : from[name]+(to[name]-from[name])*t;
     angle = mix('angle');
     tilt = mix('tilt');
+    fitAngle = mix('fitAngle');
+    fitTilt = mix('fitTilt');
     zoom = from.zoom * Math.pow(to.zoom / from.zoom, t);
     panX = zoom * ((1-t)*from.panX/from.zoom + t*to.panX/to.zoom);
     panY = zoom * ((1-t)*from.panY/from.zoom + t*to.panY/to.zoom);
@@ -243,7 +301,7 @@
 
   function stopTransition() {
     if (!transition) return;
-    ({ angle,tilt,zoom,panX,panY,gap } = transition.to);
+    ({ angle,tilt,fitAngle,fitTilt,zoom,panX,panY,gap } = transition.to);
     transition = null;
   }
 
@@ -252,6 +310,8 @@
     gap = exploded && solo < 0 ? 1 : 0;
     angle = top ? 0 : gap ? stackView.angle : assembledView.angle;
     tilt = top ? 0 : gap ? stackView.tilt : assembledView.tilt;
+    fitAngle = angle;
+    fitTilt = tilt;
     zoom = 1;
     panX = panY = 0;
     requestDraw();
@@ -312,7 +372,7 @@
       ctx.fillStyle = '#080b10';
       ctx.fillRect(0, 0, 1, 1);
       ctx.globalAlpha = 0.35 + 0.65 * brightness;
-      ctx.drawImage(edge, 0, 0, edge.width, edge.height, 0, 0, 1, 1);
+      ctx.drawImage(edge, 0, 0, Math.min(edge.width,length*2), edge.height, 0, 0, 1, 1);
       ctx.globalAlpha = 1;
       const wall = ctx.createLinearGradient(0, 0, 0, 1);
       wall.addColorStop(0, '#060811');
@@ -411,7 +471,7 @@
   function margins() {
     if (die.clientWidth <= 710) {
       const reserve = !options.hidden && (die.clientHeight < 540 || die.clientWidth > 430);
-      return {left: 0, right: reserve ? 196 : 0};
+      return {left: 0, right: reserve ? 196 : 32};
     }
     const side = solo >= 0 ? 1 : separation();
     return {left: 157 * side, right: options.hidden ? 74 * side : 226};
@@ -452,15 +512,17 @@
     });
     const depth = solo < 0 ? thickness : 0;
     const topZ = solo >= 0 ? 1.05 : base + stack.length*spacing;
-    const boxW = Math.abs(c) * width + Math.abs(s) * height;
-    const boxH = (Math.abs(s)*width + Math.abs(c)*height)*t + (depth+topZ)*u;
+    const fc = Math.cos(fitAngle), fs = Math.sin(fitAngle);
+    const ft = Math.cos(fitTilt), fu = Math.sin(fitTilt);
+    const boxW = Math.abs(fc) * width + Math.abs(fs) * height;
+    const boxH = (Math.abs(fs)*width + Math.abs(fc)*height)*ft + (depth+topZ)*fu;
     const {left, right} = margins();
-    const narrow = die.clientWidth < 540;
+    const narrow = die.clientWidth <= 710;
     const space = w - left - right;
     const fit = Math.min(space * 0.94 / boxW, (h - (narrow ? 148 : 116)) / boxH);
     const scale = zoom * Math.max(0.01, Math.min(fit, space * 0.85 / width));
     const ox = (w + left - right)/2 + panX;
-    const oy = h/2 + panY + (topZ-depth)*u*scale/2 + (narrow ? 12 : 0);
+    const oy = h/2 + panY + (topZ-depth)*u*scale/2 + (narrow ? 20 : 0);
     const x0 = ox - scale * (c*width - s*height) / 2;
     const y0 = oy - scale * t * (s*width + c*height) / 2;
     if (solo < 0) {
@@ -470,14 +532,14 @@
       drawWalls(top, depth*u*scale, scale, dpr);
     }
     const density = scale*dpr;
-    const defaultStack = solo < 0 && layout.layers.every(l => l.visible === (l.role !== 'via'));
+    const defaultStack = solo < 0 && gold.selectedIndex === 0 && layout.layers.every(l => l.visible === (l.role !== 'via'));
     const view = { w:pw, h:ph, x:x0*dpr, y:y0*dpr, scale:density, cssScale:scale, width, height,
       occlusion:spacing ? 1 : 0, c,s,t,u,stack,gap:spacing,solo,zoom,defaultStack,
       lightX,lightY,lite:mode.checked };
     function paintBase(target) {
-      if (!detail.src && density > 1.1) {
+      if (!detail.src && (refined || (!gdsModel.progressive && density > 1.1))) {
         detail.onload = requestDraw;
-        detail.src = mode.checked ? 'lite.webp' : 'detail.webp';
+        detail.src = (refined?'fine/':'')+(mode.checked ? 'lite.webp' : 'detail.webp');
       }
       const surface = detail.complete && detail.naturalWidth ? detail : preview;
       target.drawImage(surface,0,0,width,height);
@@ -497,6 +559,8 @@
         stack:stack.map(({layer,z},i) => ({layer,z:z-(i+1)*spacing}))} : view;
       if (blending) target.clearRect(0,0,pw,ph);
       layout.draw(target, flat, () => paintBase(target), reflectLight);
+      view.viewportReady = flat.viewportReady;
+      view.meshReady = flat.meshReady;
       target.save();
       target.setTransform(density*c,density*s*t,-density*s,density*c*t,flat.x,flat.y-base*u*density);
       reflectLight(scale, 1, target);
@@ -510,6 +574,12 @@
       }
     }
 
+    canvas.toggleAttribute('data-viewport',!!view.viewportReady);
+    canvas.toggleAttribute('data-mesh',!!view.meshReady);
+    if(gdsModel.progressive && !canvas.dataset.painted && stack.every(({layer}) =>
+        !layer.tiled || layer.mask instanceof HTMLCanvasElement || layer.mask?.naturalWidth)) {
+      canvas.dataset.painted='true';
+    }
     const physicalScale = scale / gdsModel.umPerUnit;
     const decade = 10 ** Math.floor(Math.log10(82 / physicalScale));
     const length = [5,2,1].find(n => n * decade * physicalScale <= 82.001) * decade;
@@ -525,7 +595,7 @@
     const next = Math.max(0.5, Math.min(maxZoom, zoom * factor));
     const {left, right} = margins();
     x -= (left - right) / 2;
-    if (die.clientWidth < 540) y -= 12;
+    if (die.clientWidth <= 710) y -= 20;
     panX = x + (panX - x) * next / zoom;
     panY = y + (panY - y) * next / zoom;
     zoom = next;
@@ -565,10 +635,6 @@
         (old.offsetY + other.offsetY - canvas.clientHeight) / 2);
       drag(dx / 2, dy / 2, true);
     }
-  };
-  canvas.onpointerleave = () => {
-    lightX = lightY = 0;
-    requestDraw();
   };
   canvas.addEventListener('wheel', e => {
     if ((zoom <= 0.5 && e.deltaY > 0) || (zoom >= maxZoom && e.deltaY < 0)) return;
@@ -631,7 +697,6 @@
 
   mode.onchange = () => {
     try { localStorage.setItem('gds-performance', mode.checked ? 'on' : 'off'); } catch {}
-    lightX = lightY = 0;
     layout.clear();
     detail.removeAttribute('src');
     detail = new Image();

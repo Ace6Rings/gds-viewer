@@ -4,21 +4,33 @@ Double-click **Start Viewer.cmd** on Windows. Keep its window open and use **Ctr
 
 ## Opening a layout
 
-Drop a GDSII file onto the viewport or click **Import GDS**. Pick a root for a multi-root layout. The previous chip stays interactive during conversion. A dense layout can take minutes. **Layer map** edits order, names, inclusion and materials after import. For more than 16 unrecognized pairs, choose the map before rendering. The last included layer uses the gold finish. Vias start unchecked.
+Drop a GDSII, gzipped GDSII or OASIS layout into the dashed box or click anywhere inside to browse. **View sample chip** appears only if the local demo is installed. To replace the current chip, drop another file onto the canvas or click **Import GDS**. The previous chip stays interactive during conversion. **Cancel** stops the upload or requests a stop at the next conversion checkpoint.
 
-Drag to orbit, Shift-drag or right-drag to pan, scroll or pinch to zoom. In exploded mode, click a layer name to isolate it and **All layers** to return to the checked subset. Click the canvas for arrow keys, +/− and Home. Use Customize for finishes and layer spacing.
+Choose a top cell when prompted. **Layer map** lets you change the order, names, inclusion and materials. For an unrecognized process with more than 16 pairs this opens before rendering so you can select a smaller stack. The last included layer uses the gold finish. Vias start unchecked.
+
+Drag to orbit, Shift-drag or right-drag to pan, scroll or pinch to zoom. In exploded mode, click a layer name to isolate it and **All layers** to return to the checked subset. Click the canvas for arrow keys, +/− and Home. Under **Customize → Gold layer**, choose which layer gets the gold finish. It starts on the highest layer of each layout. The two layers swap colors without changing visibility, order or geometry. **Restore defaults** returns gold to the top layer and resets the palette and spacing.
 
 ## Geometry and privacy
 
-KLayout reads hierarchy, arrays, transformations, paths, boxes and polygons. The converter merges each selected pair, tiles Manhattan rectangles, triangulates remaining polygons and extrudes their perimeter edges. Before displaying a model it decodes the geometry back onto the database grid and checks that its symmetric difference with each source region is empty. Text is omitted. The ruler uses the file's database units.
+KLayout reads hierarchy, arrays, transformations, paths, boxes and polygons. The converter tiles Manhattan rectangles, triangulates remaining polygons and extrudes their perimeter edges. Small designs are verified before display. For large designs the overview comes directly from the KLayout hierarchy. As you zoom, each requested mesh tile is decoded and compared with its source region by integer-grid XOR before delivery. The rest of the die is not exhaustively checked at import time. Text is omitted. The ruler uses the file's database units.
 
-The GF180 preset in `assets/example-stack.json` is inferred when all ten pairs exist. Other processes default to numeric layer/datatype order with illustrative materials. Confirm the map against your technology files. The slab, film thicknesses, colors and vertical distances are illustrative. No process extraction or DRC is performed. Large arrays, many layers and dense angled meshes can exceed RAM or GPU capacity. Use trusted files. Unresolved references and geometry mismatches stop conversion.
+The GF180 preset in `assets/example-stack.json` is inferred when all ten pairs exist. The [SKY130 layer reference](https://skywater-pdk.readthedocs.io/en/main/rules/layers.html) supplies drawing pairs for `assets/sky130-stack.json`. Its preset requires diffusion, poly, local interconnect, mcon, Metal 1, Via 1 and Metal 2. Other processes default to numeric layer/datatype order. Confirm the suggested map against your technology files. The slab, film thicknesses, materials and vertical distances are illustrative. No process extraction or DRC is performed.
+
+The GF180 preset also includes Via 4 (41/0) and Metal 5 (81/0) when both are present, as in the five-metal wrapper.
+
+## Large layouts
+
+Files starting at 16 MiB or one million expanded shapes use progressive rendering. You can rotate, select layers and zoom while **Refining** is visible. KLayout draws a supersampled overview first. Workers calculate full-resolution area coverage in strips, with a 5760-pixel composite for the standard GF180 and SKY130 stacks. On zoom, KLayout renders the visible area of all displayed layers in a single request. The browser keeps the last sharp view where it still covers the screen, then shows the new masks together. Exact 3D geometry replaces the flat detail once the visible tiles are ready. Offscreen geometry is evicted above a 256 MiB cache target.
+
+The server uses up to ten worker processes, bounded by processor count and estimated free memory on Windows. Workers cache the current layout to avoid reparsing for each request. Reopening an identical file in the same session reuses its completed or active conversion after the local file transfer. Complex geometry, extreme arrays or many layers can still exceed memory, disk or GPU capacity. Use trusted files.
 
 Files are processed locally. The server keeps imports and generated models in a temporary directory until normal shutdown. A forced exit may leave temporary data. Appearance settings use browser storage. The optional local `demo/` contains geometry from the portfolio project and is ignored by Git. A fresh checkout starts with an import prompt. Do not publish generated models without permission.
 
 ## Verification
 
-With Edge and the Python Playwright package installed, run `python test_viewer.py` in this workspace with the demo present. Run `python test_viewer.py real` to repeat the portfolio import using its original local Downloads path. The tests start their own ephemeral loopback server.
+Set the `WRAPPER` environment variable to the five-metal wrapper GDS path, then run `python test_viewer.py wrapper refine` to measure the first fully painted view, repeat open and background refinement. The benchmark also requests zoom geometry and checks for all twelve layer controls.
+
+With Edge and Python Playwright installed, run `python test_viewer.py` with the demo present for the UI and gzip drop tests. Run `python test_viewer.py real` to repeat the portfolio import using its original local Downloads path and compare with the original renderer when present. The self-contained `python test_viewer.py flat` and `python test_viewer.py large` tests generate 2.2 million rectangles as flat GDSII and hierarchical OASIS respectively. The tests start their own ephemeral loopback server.
 
 To regenerate the optional reference in an unused directory, use the following commands in PowerShell.
 

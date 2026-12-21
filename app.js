@@ -1,37 +1,76 @@
 const $ = selector => document.querySelector(selector);
 const frame=$('iframe'), dialog=$('dialog'), statusBox=$('aside');
-let current, editing, rows, version=0;
+let current, editing, rows, version=0, transfer, pending;
+try {document.documentElement.classList.toggle('dark',localStorage.getItem('gds-theme')==='dark')} catch {}
 function show(id,name,size) {
+  $('#quality').textContent='';
+  document.body.classList.remove('landing');
   frame.src='/'+id+'/index.html';
   frame.hidden=true;
-  $('#empty').hidden=true;
   $('#file').textContent=name;
   $('#file').title=name;
   $('#size').textContent=size.join(' × ')+' µm';
   $('#edit').hidden=!current;
 }
-function notice(message,busy=false) {
+function notice(message,busy=false,percent) {
   statusBox.hidden=!message;
   $('aside span').textContent=message;
   statusBox.classList.toggle('busy',busy);
-  $('aside button').hidden=busy;
+  $('aside button').textContent=busy?'Cancel':'Dismiss';
+  if(percent==null) $('progress').removeAttribute('value');
+  else $('progress').value=percent;
 }
-$('aside button').onclick=()=>notice('');
+function stopJob(id) {
+  if(id) fetch('/cancel/'+id,{method:'POST',headers:{'X-GDS':'local'}}).catch(()=>{});
+}
+function cancel(){
+  ++version;
+  transfer?.abort();
+  stopJob(pending);
+  pending=null;
+  notice('');
+}
+$('aside button').onclick=cancel;
+function upload(file,v) {
+  return new Promise((resolve,reject)=>{
+    const xhr=transfer=new XMLHttpRequest();
+    xhr.open('POST','/import');
+    xhr.setRequestHeader('X-GDS','local');
+    xhr.responseType='json';
+    xhr.upload.onprogress=e=>{
+      if(v===version && e.lengthComputable) notice('Reading file · '+Math.round(100*e.loaded/e.total)+'%',true,100*e.loaded/e.total);
+    };
+    xhr.onload=()=>xhr.response?.id?resolve(xhr.response):reject(Error('Could not save this file. Check free disk space.'));
+    xhr.onerror=()=>reject(Error('The local viewer stopped responding. Restart Start Viewer.cmd.'));
+    xhr.onabort=()=>reject(Error('Cancelled'));
+    xhr.send(file);
+  });
+}
 window.onmessage=e=>{
-  if(e.source===frame.contentWindow && e.origin===location.origin)
-    document.documentElement.classList.toggle('dark',!!e.data.dark);
+  if(e.source!==frame.contentWindow || e.origin!==location.origin) return;
+  if(typeof e.data?.dark==='boolean') document.documentElement.classList.toggle('dark',e.data.dark);
+  if(typeof e.data?.quality==='string') $('#quality').textContent=e.data.quality;
 };
 function enableDrop(doc) {
   let timer;
+  function leave(){
+    document.body.classList.remove('dragging');
+    $('#drop').hidden=true;
+    $('#empty strong').textContent='Drop a GDS file here';
+  }
   doc.addEventListener('dragover',e=>{
     e.preventDefault();
+    if(dialog.open) return;
+    document.body.classList.add('dragging');
+    $('#empty strong').textContent='Release to open';
     $('#drop').hidden=false;
     clearTimeout(timer);
-    timer=setTimeout(()=>$('#drop').hidden=true,180);
+    timer=setTimeout(leave,600);
   });
   doc.addEventListener('drop',e=>{
     e.preventDefault();
-    $('#drop').hidden=true;
+    leave();
+    if(dialog.open) return;
     const file=e.dataTransfer.files[0];
     if(file) run(file);
   });
@@ -53,19 +92,26 @@ async function json(path,opts) {
   return r.json();
 }
 async function run(file,options) {
-  const v=++version;
-  notice('Opening '+file.name,true);
+  cancel();
+  const v=version;
+  $('aside b').textContent=file.name;
+  if(!options && !file.size) return notice('This file is empty. Choose a GDSII or OASIS layout.');
+  notice('Reading layout',true);
   try {
-    const {id}=await json(options?'/build':'/import',{method:'POST',headers:{'X-GDS':'local'},body:options?JSON.stringify(options):file});
+    const {id}=options?await json('/build',{method:'POST',headers:{'X-GDS':'local'},body:JSON.stringify(options)}):await upload(file,v);
+    if(v!==version) return stopJob(id);
+    transfer=null;
+    pending=id;
     while(v===version) {
       const job=await json('/status/'+id);
       if(v!==version) return;
       if(job.status==='error') throw Error(job.message);
       if(job.status==='busy'){
-        notice(job.message,true);
+        notice(job.message,true,job.percent);
         await new Promise(resolve=>setTimeout(resolve,550));
         continue;
       }
+      pending=null;
       notice('');
       job.name=file.name;
       if(job.status==='choose') return editor(job);
@@ -74,10 +120,14 @@ async function run(file,options) {
       return;
     }
   } catch(error) {
-    if(v===version) notice(error.message);
+    if(v===version) {
+      pending=null;
+      notice(error.message);
+    }
   }
 }
 function editor(job) {
+  $('h2').textContent=job.rows?'Layer map':'Choose a top cell';
   editing=job;
   $('#cell').replaceChildren(...job.roots.map(name=>new Option(name,name,false,name===job.cell)));
   $('#cells').hidden=job.roots.length===1;
@@ -85,7 +135,7 @@ function editor(job) {
     const mapped=!!job.rows && $('#cell').value===job.cell;
     rows=mapped?structuredClone(job.rows):[];
     $('p').textContent=mapped?
-      (job.known?'GF180 preset suggested by layer numbers. ':'Numeric order assumed. ')+
+      (job.known?job.known+' preset suggested by layer numbers. ':'Numeric order assumed. ')+
       'Check layers to include, from bottom to top. The last selected layer gets the gold finish. Vias start hidden.':
       'Choose the top cell to render.';
     renderRows();
@@ -95,6 +145,11 @@ function editor(job) {
 }
 function renderRows() {
   const section=$('section');
+  const count=rows.filter(row=>row[4]).length;
+  $('#bulk').hidden=rows.length<3;
+  $('#bulk small').textContent=count+' of '+rows.length+' selected';
+  $('footer button').disabled=rows.length>0 && count===0;
+  const top=rows.findLastIndex(row=>row[4]);
   section.replaceChildren();
   rows.forEach((row,i)=>{
     const div=document.createElement('div');
@@ -105,7 +160,7 @@ function renderRows() {
     check.checked=row[4];
     name.value=row[2];
     name.oninput=()=>row[2]=name.value.trim()||pair.textContent;
-    const exposed=row[4] && !rows.slice(i+1).some(r=>r[4]);
+    const exposed=i===top;
     check.onchange=()=>{row[4]=check.checked;renderRows()};
     role.disabled=exposed;
     const material=exposed?'top':row[3]==='top'?'upper':row[3];
@@ -126,6 +181,12 @@ function renderRows() {
     section.append(div);
   });
 }
+for(const id of ['all','none']) {
+  $('#'+id).onclick=()=>{
+    for(const row of rows) row[4]=id==='all';
+    renderRows();
+  };
+}
 $('#edit').onclick=()=>editor(current);
 $('#close').onclick=()=>dialog.close();
 $('form').onsubmit=e=>{
@@ -141,8 +202,7 @@ $('form').onsubmit=e=>{
   dialog.close();
   run(editing,options);
 };
-json('/initial').then(({demo})=>{
-  if(version) return;
-  if(demo) show('demo','AceputerV2',[1440.32,736.96]);
-  else $('#empty').hidden=false;
-}).catch(()=>notice('Open Start Viewer.cmd to run the local viewer.'));
+$('#demo').onclick=()=>{cancel();show('demo','AceputerV2',[1440.32,736.96])};
+if(location.protocol==='file:') notice('Double-click Start Viewer.cmd in this folder to open the viewer.');
+else json('/initial').then(({demo})=>$('#demo').hidden=!demo)
+  .catch(()=>notice('Open Start Viewer.cmd to run the local viewer.'));

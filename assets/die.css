@@ -1,5 +1,6 @@
 #gds { scroll-margin-top: 12vh; }
 .die {
+  isolation: isolate;
   position: relative;
   container-type: inline-size;
   box-sizing: border-box;
@@ -363,7 +364,7 @@ body:has(#expanded-die[open]) { overflow: hidden; }
   box-sizing: border-box;
   padding: 10px 12px 12px;
   box-shadow: 0 6px 20px #041d160f;
-  max-height: min(320px, 90vh);
+  max-height: min(390px, 90vh);
   overflow: auto;
 }
 .die-options-heading, .die-spacing > span {
@@ -379,6 +380,18 @@ body:has(#expanded-die[open]) { overflow: hidden; }
   border-bottom: 1px solid var(--line);
 }
 .die-custom [data-action="dismiss"] { width: 26px; height: 26px; margin-right: -5px; }
+.die-gold { display: grid; gap: 5px; margin-bottom: 11px; }
+.die-gold select {
+  width: 100%;
+  min-width: 0;
+  height: 31px;
+  padding: 0 5px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  font: inherit;
+  background: var(--panel);
+  color: inherit;
+}
 .die-palettes { margin: 0; padding: 0; border: 0; }
 .die-palettes legend { padding: 0 0 7px; }
 .die-palettes legend span { display: none; }

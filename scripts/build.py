@@ -37,6 +37,10 @@ def layer_specs(mapping):
         slot, depth, color, ink, opacity = STYLES[role]
         if role == "via":
             slot = min(8, 4 + 2 * sum(s["role"] == role for s in result))
+            if slot == 6:
+                depth, color, ink = .52, "#f4c587", "#f3ce92"
+            elif slot == 8:
+                depth, color, ink = .65, "#e59d60", "#efad6a"
         result.append(dict(pair=pair, name=name, role=role, material=slot, thickness=depth,
                            metal=color, pigment=ink, opacity=opacity))
     if not result or result[-1]["role"] != "top" or any(s["role"] == "top" for s in result[:-1]):
@@ -74,11 +78,10 @@ def rectangles(source, bounds, pair):
     return np.fromiter(values(), dtype=np.int64).reshape(-1, 4)
 
 
-def coverage(rects, size, width, height):
+def accumulate(grid, rects, width, height):
     # Exact subpixel box coverage via an integrated 2D difference grid.
     # Input is disjoint, so each area contributes exactly once.
-    w, h = size
-    grid = np.zeros((h + 2, w + 2), dtype=np.float64)
+    h, w = grid.shape[0]-2, grid.shape[1]-2
     for start in range(0, len(rects), 100000):
         x, y, dx, dy = rects[start:start + 100000].T
         for X, Y, sign in [(x,y,1), (x+dx,y,-1), (x,y+dy,-1), (x+dx,y+dy,1)]:
@@ -87,9 +90,15 @@ def coverage(rects, size, width, height):
             for u, fx in enumerate((1-(X-i), X-i)):
                 for v, fy in enumerate((1-(Y-j), Y-j)):
                     np.add.at(grid, (j+v, i+u), sign * fx * fy)
+
+
+def coverage(grid):
     grid.cumsum(0, out=grid)
     grid.cumsum(1, out=grid)
-    return Image.fromarray((255 * grid[:h,:w].clip(0,1)).round().astype('uint8'))
+    grid.clip(0,1,out=grid)
+    grid *= 255
+    np.rint(grid,out=grid)
+    return Image.fromarray(grid[:-2,:-2].astype('uint8'))
 
 
 def pack(rects, tiles, size, columns):
@@ -108,19 +117,19 @@ def pack(rects, tiles, size, columns):
         buf.extend(fields.tobytes(order='C'))
 
 
-def check(model, encoded, cell, layout, bounds):
+def check(model, encoded, cell, layout, bounds, region=None, clip=None):
     # Read the written payload, including tile order, signed origin and Y flip.
     offsets = [0] * len(encoded)
     for i, spec in enumerate(model["layers"]):
         pair = spec["pair"]
         layer = layout.find_layer(*map(int, pair.split('/')))
-        source = db.Region(cell.begin_shapes_rec(layer))
+        source = db.Region(cell.begin_shapes_rec(layer)) if region is None else region
         recovered = db.Region()
         def add(rects):
             for x, y, w, h in rects:
                 x, y = x+bounds.left, bounds.top-y
                 recovered.insert(db.Box(x, y-h, x+w, y))
-        if spec["role"] == "top":
+        if spec["role"] == "top" and not spec.get('tiled'):
             add(np.array(model["overview"][i],dtype=np.int64).reshape(-1,4).tolist())
         else:
             for k, buf in enumerate(encoded):
@@ -138,12 +147,76 @@ def check(model, encoded, cell, layout, bounds):
         for k in range(0,len(triangles),6):
             recovered.insert(db.Polygon([db.Point(bounds.left + triangles[j], bounds.top - triangles[j+1])
                                          for j in range(k,k+6,2)]))
-        mismatch = source ^ recovered
+        mismatch = source ^ (recovered & clip if clip is not None else recovered)
         if not mismatch.is_empty():
             raise ValueError(f"Geometry mismatch on {pair} at {mismatch.bbox()}")
-        print(f"{pair} {spec['name']} passed polygon XOR", flush=True)
+        if region is None:
+            print(f"{pair} {spec['name']} passed polygon XOR", flush=True)
     if offsets != [len(t) for t in encoded]:
         raise ValueError("Unexpected trailing tile data")
+
+def can_slice(cell, layer):
+    # Never introduce a new rounded vertex on a diagonal at a strip boundary.
+    store = db.DeepShapeStore()
+    region = db.Region(cell.begin_shapes_rec(layer),store)
+    region.merged_semantics = False
+    return region.non_rectilinear().is_empty()
+
+
+def live_layer(args, cell, layout, layer, model, spec, bounds, out, size, progress):
+    """Bound peak memory by writing each verified strip before expanding the next."""
+    cols, rows, tile = model['columns'], model['rows'], model['tile']
+    dense = args.counts[layer] >= 300000 and can_slice(cell,layer)
+    step = 1 if dense else rows
+    grid = None
+    overview = []
+    spec.update(triangles=[],edges=[])
+    model['overview'].append([])
+    for start in range(0,rows,step):
+        progress(start/rows)
+        offset = start*tile
+        strip = db.Box(bounds.left,max(bounds.bottom,bounds.top-offset-step*tile),
+                       bounds.right,bounds.top-offset)
+        if dense:
+            source = db.Region(cell.begin_shapes_rec_overlapping(layer,strip)) & strip
+            boxes = source
+        else:
+            source = db.Region(cell.begin_shapes_rec(layer))
+            boxes,spec['triangles'],spec['edges'] = split_geometry(source,bounds)
+        rects = rectangles(boxes,strip,spec['pair'])
+        del boxes
+        spec['tiled'] = spec['role']!='top' or dense or len(rects)>100000
+        buffers = []
+        if spec['tiled']:
+            buffers = [bytearray() for _ in range(cols*step)]
+            pack(rects,buffers,tile,cols)
+            if grid is None:
+                grid = np.zeros((size[1]+2,size[0]+2),dtype=np.float64)
+            rects[:,1] += offset
+            accumulate(grid,rects,bounds.width(),bounds.height())
+            # Keep the broad lower routing reflective at overview scale, as in
+            # the portfolio. Small wires remain in the mask and zoom tiles.
+            if spec['role'] in ('lower','metal','upper') and overview is not None:
+                w,h = rects[:,2:].T * model['unit']
+                broad = rects[(w>=.9) & (h>=.9) & (w*h>=10)]
+                if len(overview)+broad.size > 4*12000:
+                    overview = None
+                else:
+                    overview.extend(broad.ravel().tolist())
+        else:
+            model['overview'][-1] = rects.ravel().tolist()
+        del rects
+        part = dict(columns=cols,tile=tile,layers=[spec],overview=model['overview'][-1:])
+        check(part,buffers,cell,layout,strip,source)
+        del source
+        for index, data in enumerate(buffers,start*cols):
+            with (out/'tiles'/f'{index}.bin').open('ab') as dest:
+                dest.write(data)
+    if overview:
+        model['overview'][-1] = overview
+    print(f"{spec['pair']} passed polygon XOR",flush=True)
+    return coverage(grid) if grid is not None else None
+
 
 def build(args, layout, cell, out):
     mapping = json.loads(args.map.read_text(encoding="utf-8-sig"))
@@ -156,9 +229,13 @@ def build(args, layout, cell, out):
     tile = (longest + 19) // 20
     unit = 1440 / longest
     columns, rows = (width+tile-1)//tile, (height+tile-1)//tile
-    tiles = [bytearray() for _ in range(columns * rows)]
+    live = hasattr(args,'counts')
+    if live:
+        (out/'tiles').mkdir()
+    else:
+        tiles = [bytearray() for _ in range(columns * rows)]
     model = dict(cell=cell.name, dbu=layout.dbu, origin=[bounds.left,bounds.top], width=width*unit, height=height*unit, umPerUnit=layout.dbu/unit, unit=unit,
-                 columns=columns, rows=rows, tile=tile, layers=specs, overview=[])
+                 columns=columns, rows=rows, tile=tile, layers=specs, overview=[],streamed=live)
     def dims(res):
         return tuple(max(1, round(n * min(args.pixels, res) / longest)) for n in (width,height))
     masks = out / 'layers'
@@ -168,22 +245,28 @@ def build(args, layout, cell, out):
         layer = layout.find_layer(n,d)
         if layer is None:
             raise ValueError(f"Missing layer {n}/{d}")
-        if hasattr(args, 'progress'):
-            args.progress(f"Building {spec['name']} ({i+1}/{len(specs)})")
-        source = db.Region(cell.begin_shapes_rec(layer))
-        if source.is_empty():
-            raise ValueError(f"No polygons on {n}/{d}")
-        boxes, spec["triangles"], spec["edges"] = split_geometry(source,bounds)
-        rects = rectangles(boxes, bounds, spec["pair"])
-        del source, boxes
-        print(f"{n}/{d} {spec['name']}  {len(rects):,} rectangles", flush=True)
-        if role == "top":
-            model["overview"].append(rects.ravel().tolist())
-            continue
-        # All lower geometry is tiled. The mask supplies its overview.
-        model["overview"].append([])
-        pack(rects, tiles, tile, columns)
-        mask = coverage(rects, composite.size, width, height)
+        if live:
+            def progress(fraction):
+                args.progress(f"Building {spec['name']} · layer {i+1} of {len(specs)}",90*(i+fraction)/len(specs))
+            mask = live_layer(args,cell,layout,layer,model,spec,bounds,out,composite.size,progress)
+            if mask is None:
+                continue
+        else:
+            source = db.Region(cell.begin_shapes_rec(layer))
+            if source.is_empty():
+                raise ValueError(f"No polygons on {n}/{d}")
+            boxes, spec["triangles"], spec["edges"] = split_geometry(source,bounds)
+            rects = rectangles(boxes, bounds, spec["pair"])
+            del source, boxes
+            if role == "top":
+                model["overview"].append(rects.ravel().tolist())
+                continue
+            model["overview"].append([])
+            pack(rects, tiles, tile, columns)
+            grid = np.zeros((composite.height+2,composite.width+2),dtype=np.float64)
+            accumulate(grid,rects,width,height)
+            mask = coverage(grid)
+            del grid
         if spec["triangles"]:
             w,h = composite.size
             extra = Image.new("L",(2*w,2*h))
@@ -199,18 +282,29 @@ def build(args, layout, cell, out):
         image = Image.new("RGB", small.size, spec['pigment'])
         image.putalpha(small)
         image.save(masks/f'{i}.webp', lossless=True, method=3)
+    if live:
+        args.progress("Finishing surface textures",90)
     for name, res, quality in [('preview',1728,94), ('lite',3200,87), ('detail',args.pixels,94)]:
         composite.resize(dims(res), Image.Resampling.LANCZOS).save(out/f"{name}.webp", quality=quality)
-    payload = [base64.b64encode(zlib.compress(t,6)).decode('ascii') for t in tiles]
     def store(name, prefix, obj):
         path = out/name
+        if live:
+            with path.open('w',encoding='ascii') as dest:
+                dest.write(prefix)
+                json.dump(obj,dest,separators=(',',':'))
+                dest.write(';')
+            return obj
         path.write_text(prefix + json.dumps(obj,separators=(',',':')) + ';',encoding='ascii')
         return json.loads(path.read_text(encoding='ascii')[len(prefix):-1])
     model = store('model.js','const gdsModel = ',model)
-    payload = store('tiles.js','window.gdsTiles = ',payload)
-    if hasattr(args, 'progress'):
-        args.progress('Verifying polygon geometry')
-    check(model, [zlib.decompress(base64.b64decode(s)) for s in payload], cell, layout, bounds)
+    if live:
+        for k,path in enumerate((out/'tiles').glob('*.bin')):
+            args.progress("Compressing detail tiles",95+5*k/(columns*rows))
+            path.write_bytes(zlib.compress(path.read_bytes(),3))
+    else:
+        payload = [base64.b64encode(zlib.compress(t,6)).decode('ascii') for t in tiles]
+        payload = store('tiles.js','window.gdsTiles = ',payload)
+        check(model, [zlib.decompress(base64.b64decode(s)) for s in payload], cell, layout, bounds)
     for name in ('die.js','die.css','layout.js','prisms.js'):
         shutil.copyfile(ASSETS/name,out/name)
     page = (ASSETS/'index.html').read_text(encoding='utf-8')
