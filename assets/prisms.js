@@ -308,7 +308,7 @@ function createPrisms() {
       }
       gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 0, 0);
       for (let i = 0; i < v.stack.length; i++) {
-        gl.uniform3f(uniforms.stack, v.scale, v.stack[i].z - .04, .02);
+        gl.uniform3f(uniforms.stack, v.scale, v.stack[i].z - .12, .04);
         gl.drawElementsInstanced(gl.TRIANGLES, 6, gl.UNSIGNED_BYTE, 0, 1);
       }
       gl.colorMask(true, true, true, true);

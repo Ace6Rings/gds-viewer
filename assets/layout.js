@@ -666,7 +666,7 @@ function createLayoutRenderer(redraw) {
     const now = performance.now();
     const elapsed = Math.max(1,now-lastFrame);
     lastFrame = now;
-    const density = Math.max(v.zoom*.2, v.cssScale*Math.sqrt(Math.max(.24,v.t)));
+    const density = Math.max(v.zoom*.25, v.cssScale*Math.sqrt(Math.max(.5,v.t)));
     // Continuous sliding-scale progression from macro overview to crisp 3D relief.
     const target = v.lite ? smoothstep(2.0,6.8,density) : smoothstep(1.2,4.8,density);
     const lift = smoothstep(1.6,9.5,density);
@@ -683,7 +683,7 @@ function createLayoutRenderer(redraw) {
       v.paths=new Map();
       v.viewportReady=fullReady;
       // Wide sliding-scale crossfade across the entire die instead of a cliff.
-      const fullTarget = fullReady ? smoothstep(1.35,7.2,density) : 0;
+      const fullTarget = fullReady ? smoothstep(1.2,4.8,density) : 0;
       const fullStep = reducedMotion.matches ? 1 : 1-Math.exp(-Math.min(32,elapsed)/95);
       fullOpacity += (fullTarget - fullOpacity) * fullStep;
       if (Math.abs(fullTarget - fullOpacity) < .002) fullOpacity = fullTarget;
@@ -835,7 +835,7 @@ function createLayoutRenderer(redraw) {
     ink.fillRect(0,0,mask.width,mask.height);
   }
 
-  function coating(ctx, v, layer, separate) {
+  function coating(ctx, v, layer, separate, z = 0) {
     if (layer.role === 'top' && !layer.tiled) return;
     const sparse = layer.role === 'contact' || layer.role === 'via';
     const opacity = separate ? (sparse ? .96 : .85) : layer.opacity;
@@ -887,13 +887,13 @@ function createLayoutRenderer(redraw) {
       if (v.fullOpacity<1 && maskReady(layer)) {
         if (polished) polish(layer.mask,v);
         ctx.globalAlpha=alpha*(1-v.fullOpacity);
-        drawCroppedLayer(ctx,layer.mask,v,layer,0);
+        drawCroppedLayer(ctx,layer.mask,v,layer,z);
       }
       ctx.globalAlpha=alpha*v.fullOpacity;
       drawPaths(ctx,v.paths.get(layer.index),layer);
     } else if (maskReady(layer)) {
       if (polished) polish(layer.mask,v);
-      drawCroppedLayer(ctx,layer.mask,v,layer,0);
+      drawCroppedLayer(ctx,layer.mask,v,layer,z);
     }
     ctx.globalAlpha = 1;
   }
@@ -933,7 +933,7 @@ function createLayoutRenderer(redraw) {
       ctx.fillStyle = layer.ink + (finish.inkBase ? '13' : '23');
       ctx.fillRect(0,0,v.width,v.height);
     }
-    coating(ctx,v,layer,true);
+    coating(ctx,v,layer,true,z);
     ctx.restore();
   }
 
@@ -1116,39 +1116,30 @@ function createLayoutRenderer(redraw) {
       Math.round(v.c * 60) + '|' + Math.round(v.s * 60) + '|' + Math.round(v.u * 40) + '|';
     const refBucket = Math.round(refStrength * 10);
     const fullStamp = baseStamp + refBucket;
+    const bareFilm = layer.bareFilmStamp === fullStamp && layer.bareFilmCache
+      ? layer.bareFilmCache
+      : renderFilmToCache(v, layer, reflect, 1, baseStamp, refBucket);
     const f = (!v.lite && layer.full) ? (v.fullOpacity || 0) : 0;
     const sparse = layer.role === 'contact' || layer.role === 'via';
-    const pathAlpha = sparse ? .96 : .85;
+    const polished = gdsModel.local && layer.gold && !finish.metals;
+    const pathAlpha = polished ? .99 : (sparse ? .96 : .85);
 
     ctx.save();
     transform(ctx, v, z);
-    if (f < 1) {
-      const maskFilm = layer.filmStamp === fullStamp && layer.filmCache
-        ? layer.filmCache
-        : renderFilmToCache(v, layer, reflect, 0, baseStamp, refBucket);
-      drawCroppedLayer(ctx, maskFilm, v, layer, z);
-      // Lazily pre-bake bareFilmCache before the user reaches the transition
-      // threshold so crossing into fullOpacity > 0 hits cache on every layer.
-      if (f === 0 && !v.zooming && filmBuildsLeft > 0 &&
-          (!layer.bareFilmCache || !layer.bareFilmStamp?.startsWith(finishVersion + '|' + (v.lite ? 'L|' : 'H|') + layer.ink + '|'))) {
-        filmBuildsLeft--;
-        renderFilmToCache(v, layer, reflect, 1, baseStamp, refBucket);
-        redraw();
-      }
+    drawCroppedLayer(ctx, bareFilm, v, layer, z);
+    if (f < 1 && !(layer.role === 'top' && !layer.tiled) && maskReady(layer)) {
+      if (polished) polish(layer.mask, v);
+      ctx.globalAlpha = pathAlpha * (1 - f);
+      drawCroppedLayer(ctx, layer.mask, v, layer, z);
     }
     if (f > 0) {
-      const bareFilm = layer.bareFilmStamp === fullStamp && layer.bareFilmCache
-        ? layer.bareFilmCache
-        : renderFilmToCache(v, layer, reflect, 1, baseStamp, refBucket);
-      if (f < 1) ctx.globalAlpha = f;
-      drawCroppedLayer(ctx, bareFilm, v, layer, z);
       const bins = v.paths?.get(layer.index);
       if (bins?.length) {
         ctx.globalAlpha = pathAlpha * f;
         drawPaths(ctx, bins, layer);
       }
-      ctx.globalAlpha = 1;
     }
+    ctx.globalAlpha = 1;
     ctx.restore();
   }
 
