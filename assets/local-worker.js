@@ -71,8 +71,27 @@ function createBudget(customLimits) {
     maxVisits: customLimits?.maxTraversalVisits ?? LIMITS.maxTraversalVisits,
     shapes: 0,
     maxShapes: customLimits?.maxRenderShapes ?? LIMITS.maxRenderShapes,
+    deadlineMs: customLimits?.deadlineMs ?? 0,
+    nextBeatMs: customLimits?.onHeartbeat ? Date.now() + (customLimits.beatIntervalMs ?? 250) : 0,
+    beatIntervalMs: customLimits?.beatIntervalMs ?? 250,
+    onHeartbeat: customLimits?.onHeartbeat ?? null,
     truncated: false,
+    timedOut: false,
   };
+}
+function checkBudgetHeartbeat(budget) {
+  if (!budget.deadlineMs && !budget.onHeartbeat) return false;
+  const now = Date.now();
+  if (budget.deadlineMs && now >= budget.deadlineMs) {
+    budget.timedOut = true;
+    budget.truncated = true;
+    return true;
+  }
+  if (budget.onHeartbeat && now >= budget.nextBeatMs) {
+    budget.nextBeatMs = now + budget.beatIntervalMs;
+    budget.onHeartbeat(budget, now);
+  }
+  return false;
 }
 function normalizePreset(entry) {
   if (Array.isArray(entry)) {
@@ -679,9 +698,13 @@ function paintShapes(ctx, bin, cw, ch, ortho, a, b, c, d, e, f, rects, baseScale
   const used = bin.used;
   // Transform in double precision before passing pixel coordinates to Canvas.
   for(let k=0;k<used;k+=4) {
-    if (budget && ++budget.shapes > budget.maxShapes) {
-      budget.truncated = true;
-      return;
+    if (budget) {
+      const s = ++budget.shapes;
+      if (s > budget.maxShapes) {
+        budget.truncated = true;
+        return;
+      }
+      if ((s & 4095) === 0 && checkBudgetHeartbeat(budget)) return;
     }
     const p=shapes[k],end=shapes[k+1],width=shapes[k+2],capFlags=shapes[k+3];
     const x=int(p),y=int(p+4),u=a*x+c*y+e,v=b*x+d*y+f;
@@ -760,10 +783,12 @@ function paintRef(ctx, ref, key, cw, ch, a, b, c, d, e, f, rects, baseScale, bud
 }
 function paint(ctx,cell,key,a,b,c,d,e,f,rects,baseScale=Math.hypot(a,b),budget=createBudget()) {
   if (budget.truncated) return budget;
-  if (++budget.visits > budget.maxVisits) {
+  const v = ++budget.visits;
+  if (v > budget.maxVisits) {
     budget.truncated = true;
     return budget;
   }
+  if ((v & 1023) === 0 && checkBudgetHeartbeat(budget)) return budget;
   const coreBox=cell.coreBounds.get(key);
   if(!coreBox) return budget;
   const cw=ctx.canvas.width, ch=ctx.canvas.height;
@@ -983,23 +1008,101 @@ async function build(file,options) {
   job.warnings = [...warnings];
   postMessage({...job,model,images,size:[W,H].map(n=>+((n*dbu).toFixed(5)))},[...images,...layers.map(l=>l.resident.buffer)]);
 }
-const MAX_FULL_FLOATS = 160000000; // ~640 MB total GPU-resident budget (single copy, JS freed after upload)
+const MAX_FULL_FLOATS = 160000000; // Fallback ceiling if GPU budget is not provided
+const MAX_PREP_MS_PER_LAYER = 15000;
+const MAX_PREP_MS_TOTAL = 45000;
 const MACRO_SIZE = 2.0;  // Large rails, pads, and wide buses (visible even zoomed out).
 const COARSE_SIZE = 0.45; // Medium routing; separates rails from fine standard cells.
-class TooLargeError extends Error {}
+class TooLargeError extends Error {
+  constructor(reason = 'Layer exceeds memory budget.') {
+    super(reason);
+    this.name = 'TooLargeError';
+  }
+}
+
+function tierFloatCount(list, used) {
+  let total = 0;
+  for (let i = 0; i < list.length; i++) {
+    total += i === list.length - 1 ? used : list[i].length;
+  }
+  return total;
+}
 
 // Store every instance once in layout coordinates, split into THREE globally
 // contiguous tiers [all macro | all mid | all fine] so adjacent spatial bins
 // coalesce into minimal WebGL2 draw calls and sub-pixel tiers are skipped with
 // zero wasted vertex shader invocations during zooming.
+// If a layer exceeds its budget mid-traversal, drop fine then coarse tiers in
+// place instead of discarding all work and re-traversing up to 7 times.
 class GeometryIndex {
-  constructor(maxFloats = MAX_FULL_FLOATS, minSize = 0) {
+  constructor(maxFloats = MAX_FULL_FLOATS, minSize = 0, onCompact = null) {
     this.canvas={width:model.width,height:model.height};
     this.groups=new Map();
     this.points=[];
     this.maxFloats=maxFloats;
     this.minSize=minSize;
     this.totalFloats=0;
+    this.compactions=0;
+    this.onCompact=onCompact;
+  }
+  compactTo(nextMinSize) {
+    if (this.minSize >= nextMinSize) return false;
+    let freed = 0;
+    for (const [key, group] of this.groups) {
+      if (nextMinSize >= COARSE_SIZE && group.fine && group.fine.length) {
+        freed += tierFloatCount(group.fine, group.fineUsed);
+        group.fine = [];
+        group.fineUsed = 0;
+      }
+      if (nextMinSize >= MACRO_SIZE && group.coarse && group.coarse.length) {
+        freed += tierFloatCount(group.coarse, group.coarseUsed);
+        group.coarse = [];
+        group.coarseUsed = 0;
+      }
+      if (group.paths && group.paths.length) {
+        const nextPaths = [];
+        const src = group.paths;
+        for (let i = 0; i < src.length; ) {
+          const len = src[i];
+          const w = src[i + 1];
+          let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+          for (let j = 0; j < len; j += 2) {
+            const px = src[i + 3 + j], py = src[i + 4 + j];
+            if (px < minX) minX = px;
+            if (px > maxX) maxX = px;
+            if (py < minY) minY = py;
+            if (py > maxY) maxY = py;
+          }
+          if ((maxX - minX + w * 2) >= nextMinSize || (maxY - minY + w * 2) >= nextMinSize) {
+            for (let j = 0; j < 3 + len; j++) nextPaths.push(src[i + j]);
+          } else {
+            freed += 3 + len;
+          }
+          i += 3 + len;
+        }
+        group.paths = nextPaths;
+      }
+      if (!group.macro.length && !group.coarse.length && !group.fine.length && !group.paths.length) {
+        this.groups.delete(key);
+      }
+    }
+    this.minSize = nextMinSize;
+    this.totalFloats = Math.max(0, this.totalFloats - freed);
+    this.compactions++;
+    if (this.onCompact) this.onCompact(nextMinSize, this.totalFloats, freed);
+    return true;
+  }
+  ensureRoom(addFloats) {
+    if (this.totalFloats + addFloats <= this.maxFloats) return;
+    if (this.minSize < COARSE_SIZE) {
+      this.compactTo(COARSE_SIZE);
+      if (this.totalFloats + addFloats <= this.maxFloats) return;
+    }
+    if (this.minSize < MACRO_SIZE) {
+      this.compactTo(MACRO_SIZE);
+      if (this.totalFloats + addFloats <= this.maxFloats) return;
+    }
+    throw new TooLargeError('Layer geometry exceeded its allocated memory budget even at macro detail.');
   }
   bucket(x,y,r,t) {
     const bx=Math.floor(x/24), by=Math.floor(y/24);
@@ -1016,12 +1119,14 @@ class GeometryIndex {
     const aw = w < 0 ? -w : w;
     const ah = h < 0 ? -h : h;
     if (this.minSize && aw < this.minSize && ah < this.minSize) return;
+    const maxDim = aw > ah ? aw : ah;
+    if (this.minSize >= MACRO_SIZE && maxDim < MACRO_SIZE) return;
+    if (this.minSize >= COARSE_SIZE && maxDim < COARSE_SIZE) return;
+    this.ensureRoom(4);
     this.totalFloats += 4;
-    if (this.totalFloats > this.maxFloats) throw new TooLargeError();
     const l = w < 0 ? x + w : x;
     const b = h < 0 ? y + h : y;
     const group=this.bucket(l,b,l+aw,b+ah);
-    const maxDim = aw > ah ? aw : ah;
     let list, usedKey;
     if (maxDim >= MACRO_SIZE) { list = group.macro; usedKey = 'macroUsed'; }
     else if (maxDim >= COARSE_SIZE) { list = group.coarse; usedKey = 'coarseUsed'; }
@@ -1047,8 +1152,8 @@ class GeometryIndex {
     const [l,b,r,t]=this.bounds;
     if (this.minSize && (r - l + width * 2) < this.minSize && (t - b + width * 2) < this.minSize) return;
     const add = 3 + this.points.length;
+    this.ensureRoom(add);
     this.totalFloats += add;
-    if (this.totalFloats > this.maxFloats) throw new TooLargeError();
     const group=this.bucket(l-width,b-width,r+width,t+width);
     group.paths.push(this.points.length,width,this.lineCap==='round'?1:this.lineCap==='square'?2:0);
     for(const n of this.points) group.paths.push(n);
@@ -1057,38 +1162,44 @@ class GeometryIndex {
     let macroCount=0, coarseCount=0, fineCount=0;
     const entries=[...this.groups.entries()].sort((a,b)=>(a[1].bx-b[1].bx)||(a[1].by-b[1].by));
     for(const [,group] of entries) {
-      group.macro.forEach((a,i)=>macroCount+=i===group.macro.length-1?group.macroUsed:a.length);
-      group.coarse.forEach((a,i)=>coarseCount+=i===group.coarse.length-1?group.coarseUsed:a.length);
-      group.fine.forEach((a,i)=>fineCount+=i===group.fine.length-1?group.fineUsed:a.length);
+      macroCount += tierFloatCount(group.macro, group.macroUsed);
+      coarseCount += tierFloatCount(group.coarse, group.coarseUsed);
+      fineCount += tierFloatCount(group.fine, group.fineUsed);
     }
     const count = macroCount + coarseCount + fineCount;
     const rects=new Float32Array(count), bins=[], transfer=[rects.buffer];
     let mOff = 0, cOff = macroCount, fOff = macroCount + coarseCount;
     for(const [,group] of entries) {
       const ms = mOff;
-      group.macro.forEach((a,i)=>{
-        const slice=i===group.macro.length-1?a.subarray(0,group.macroUsed):a;
-        rects.set(slice,mOff);
-        mOff+=slice.length;
-      });
+      for (let i = 0; i < group.macro.length; i++) {
+        const a = group.macro[i];
+        const slice = i === group.macro.length - 1 ? a.subarray(0, group.macroUsed) : a;
+        rects.set(slice, mOff);
+        mOff += slice.length;
+        group.macro[i] = null; // Free source chunk immediately to reduce peak RAM
+      }
+      group.macro = null;
       const me = mOff;
       const cs = cOff;
-      group.coarse.forEach((a,i)=>{
-        const slice=i===group.coarse.length-1?a.subarray(0,group.coarseUsed):a;
-        rects.set(slice,cOff);
-        cOff+=slice.length;
-      });
+      for (let i = 0; i < group.coarse.length; i++) {
+        const a = group.coarse[i];
+        const slice = i === group.coarse.length - 1 ? a.subarray(0, group.coarseUsed) : a;
+        rects.set(slice, cOff);
+        cOff += slice.length;
+        group.coarse[i] = null;
+      }
+      group.coarse = null;
       const ce = cOff;
       const fs = fOff;
-      group.fine.forEach((a,i)=>{
-        const slice=i===group.fine.length-1?a.subarray(0,group.fineUsed):a;
-        rects.set(slice,fOff);
-        fOff+=slice.length;
-      });
-      const fe = fOff;
-      group.macro = null;
-      group.coarse = null;
+      for (let i = 0; i < group.fine.length; i++) {
+        const a = group.fine[i];
+        const slice = i === group.fine.length - 1 ? a.subarray(0, group.fineUsed) : a;
+        rects.set(slice, fOff);
+        fOff += slice.length;
+        group.fine[i] = null;
+      }
       group.fine = null;
+      const fe = fOff;
       const paths=group.paths.length?Float32Array.from(group.paths):null;
       group.paths = null;
       if(paths) transfer.push(paths.buffer);
@@ -1098,56 +1209,187 @@ class GeometryIndex {
     return {
       geometry:{rects,bins,minSize:this.minSize,macroEnd:macroCount,coarseEnd:macroCount+coarseCount,fineEnd:count,tiered:true},
       transfer,
-      floats:this.totalFloats
+      floats:this.totalFloats,
+      compactions:this.compactions,
     };
   }
 }
 
-function packLayerAdaptive(pair, origin, u, layerBudget) {
+function packLayerAdaptive(pair, origin, u, layerBudget, options = {}) {
   const [x, y] = origin;
-  // Try lossless first, then smoothly widen minSize only if this single layer
-  // exceeds its GPU share so the entire chip ALWAYS stays resident with zero patch delay.
-  for (const minSize of [0, 0.25, 0.6, 1.25, 2.5, 5, 10]) {
-    const index = new GeometryIndex(layerBudget, minSize);
-    try {
-      const budget = paint(index, root, pair, u, 0, 0, -u, -x * u, y * u, null);
-      if (budget.truncated) {
-        warnings.add('Full-detail index truncated after reaching traversal budget (incomplete geometry).');
-      }
-      const packed = index.pack();
-      packed.truncated = budget.truncated;
-      return packed;
-    } catch (error) {
-      index.groups.clear();
-      if (!(error instanceof TooLargeError)) throw error;
+  const startMs = Date.now();
+  const maxLayerMs = options.maxLayerMs ?? MAX_PREP_MS_PER_LAYER;
+  const deadlineMs = options.totalDeadlineMs
+    ? Math.min(startMs + maxLayerMs, options.totalDeadlineMs)
+    : startMs + maxLayerMs;
+  const onProgress = options.onProgress ?? null;
+  let stage = 'traversal';
+  const emit = (extra = {}) => {
+    if (!onProgress) return;
+    onProgress({
+      pair,
+      stage: extra.stage ?? stage,
+      tier: index.minSize,
+      elapsedMs: Date.now() - startMs,
+      visits: budget.visits,
+      shapes: budget.shapes,
+      allocatedBytes: index.totalFloats * 4,
+      budgetBytes: layerBudget * 4,
+      compactions: index.compactions,
+      quality: index.minSize > 0 ? 'adaptive' : (budget.truncated ? 'incomplete' : 'exact'),
+      ...extra,
+    });
+  };
+  const index = new GeometryIndex(layerBudget, 0, () => {
+    stage = 'compacting';
+    emit({ stage: 'compacting' });
+    stage = 'traversal';
+  });
+  const budget = createBudget({
+    maxTraversalVisits: options.maxVisits ?? LIMITS.maxTraversalVisits,
+    maxRenderShapes: options.maxShapes ?? LIMITS.maxRenderShapes,
+    deadlineMs,
+    beatIntervalMs: options.beatIntervalMs ?? 250,
+    onHeartbeat: () => emit({ stage: 'traversal' }),
+  });
+  try {
+    paint(index, root, pair, u, 0, 0, -u, -x * u, y * u, null, u, budget);
+    if (budget.timedOut) {
+      return { tooLarge: true, reason: 'Layer ' + pair + ' exceeded preparation time budget (' + Math.round(maxLayerMs / 1000) + 's).', stats: { elapsedMs: Date.now() - startMs, visits: budget.visits, shapes: budget.shapes } };
     }
+    if (budget.truncated) {
+      warnings.add('Full-detail index truncated after reaching traversal budget (incomplete geometry).');
+    }
+    stage = 'packing';
+    emit({ stage: 'packing' });
+    const packed = index.pack();
+    const quality = index.minSize > 0 ? 'adaptive' : (budget.truncated ? 'incomplete' : 'exact');
+    packed.geometry.quality = quality;
+    packed.quality = quality;
+    packed.truncated = budget.truncated;
+    packed.stats = {
+      pair,
+      quality,
+      minSize: index.minSize,
+      elapsedMs: Date.now() - startMs,
+      visits: budget.visits,
+      shapes: budget.shapes,
+      allocatedBytes: packed.floats * 4,
+      compactions: packed.compactions,
+    };
+    return packed;
+  } catch (error) {
+    index.groups.clear();
+    if (error instanceof TooLargeError) {
+      return { tooLarge: true, reason: error.message, stats: { elapsedMs: Date.now() - startMs, visits: budget.visits, shapes: budget.shapes } };
+    }
+    throw error;
   }
-  return { geometry: { rects: new Float32Array(0), bins: [], minSize: 10 }, transfer: [], floats: 0, truncated: true };
 }
 
-function prepareIndices(indices) {
+function negotiatePrepBudget(gpuBudget) {
+  const maxTotalFloats = gpuBudget?.budgetBytes > 0
+    ? Math.min(MAX_FULL_FLOATS, Math.floor((gpuBudget.budgetBytes * 0.9) / 4))
+    : MAX_FULL_FLOATS;
+  const maxLayerFloats = gpuBudget?.maxLayerBufferBytes > 0
+    ? Math.min(maxTotalFloats, Math.floor((gpuBudget.maxLayerBufferBytes * 0.9) / 4))
+    : maxTotalFloats;
+  return { maxTotalFloats, maxLayerFloats };
+}
+
+function prepareIndices(indices, gpuBudget, prepLimits) {
   const u = model.unit;
-  let remaining = MAX_FULL_FLOATS;
+  const { maxTotalFloats, maxLayerFloats } = negotiatePrepBudget(gpuBudget);
+  const totalStartMs = Date.now();
+  const totalDeadlineMs = totalStartMs + (prepLimits?.maxTotalMs ?? MAX_PREP_MS_TOTAL);
+  let remaining = maxTotalFloats;
   let anyLossy = false;
   let anyTruncated = false;
+  const layerStats = [];
   for (let k = 0; k < indices.length; k++) {
     const idx = indices[k];
+    const pair = model.layers[idx].pair;
     const left = Math.max(1, indices.length - k);
-    const layerBudget = Math.max(4000000, Math.floor(remaining / left));
-    const { geometry, transfer, floats, truncated } = packLayerAdaptive(model.layers[idx].pair, model.origin, u, layerBudget);
-    remaining = Math.max(4000000, remaining - floats);
+    const layerBudget = Math.min(maxLayerFloats, Math.floor(remaining / left));
+    if (layerBudget <= 0 || Date.now() >= totalDeadlineMs) {
+      const reason = layerBudget <= 0
+        ? 'Aggregate full-detail memory budget exhausted before layer ' + pair + '.'
+        : 'Full-detail preparation time budget exceeded before layer ' + pair + '.';
+      postMessage({ prepProgress: { doneLayers: k, totalLayers: indices.length, layerIndex: idx, pair, stage: 'fallback', quality: 'fallback' } });
+      postMessage({ tooLarge: true, reason, layerIndex: idx, pair, layerStats, warnings: [...warnings] });
+      return;
+    }
+    postMessage({
+      prepProgress: {
+        doneLayers: k,
+        totalLayers: indices.length,
+        layerIndex: idx,
+        pair,
+        stage: 'traversal',
+        tier: 0,
+        elapsedMs: 0,
+        visits: 0,
+        shapes: 0,
+        allocatedBytes: 0,
+        budgetBytes: layerBudget * 4,
+        totalBudgetBytes: maxTotalFloats * 4,
+        quality: 'exact',
+      }
+    });
+    const packed = packLayerAdaptive(pair, model.origin, u, layerBudget, {
+      maxLayerMs: prepLimits?.maxLayerMs ?? MAX_PREP_MS_PER_LAYER,
+      totalDeadlineMs,
+      maxVisits: prepLimits?.maxTraversalVisits ?? LIMITS.maxTraversalVisits,
+      maxShapes: prepLimits?.maxRenderShapes ?? LIMITS.maxRenderShapes,
+      beatIntervalMs: prepLimits?.beatIntervalMs ?? 250,
+      onProgress: info => postMessage({
+        prepProgress: {
+          doneLayers: k,
+          totalLayers: indices.length,
+          layerIndex: idx,
+          totalBudgetBytes: maxTotalFloats * 4,
+          ...info,
+        }
+      }),
+    });
+    if (packed.tooLarge) {
+      postMessage({ prepProgress: { doneLayers: k, totalLayers: indices.length, layerIndex: idx, pair, stage: 'fallback', quality: 'fallback' } });
+      postMessage({ tooLarge: true, reason: packed.reason, layerIndex: idx, pair, layerStats, warnings: [...warnings] });
+      return;
+    }
+    const { geometry, transfer, floats, truncated, quality, stats } = packed;
+    remaining = Math.max(0, remaining - floats);
     if (geometry.minSize > 0) anyLossy = true;
     if (truncated) anyTruncated = true;
-    postMessage({ geometry, layerIndex: idx, truncated }, transfer);
+    layerStats.push(stats);
+    postMessage({
+      prepProgress: {
+        doneLayers: k,
+        totalLayers: indices.length,
+        layerIndex: idx,
+        pair,
+        stage: 'transfer',
+        tier: geometry.minSize,
+        elapsedMs: stats.elapsedMs,
+        visits: stats.visits,
+        shapes: stats.shapes,
+        allocatedBytes: floats * 4,
+        budgetBytes: layerBudget * 4,
+        totalBudgetBytes: maxTotalFloats * 4,
+        quality,
+      }
+    });
+    postMessage({ geometry, layerIndex: idx, truncated, quality, stats }, transfer);
   }
-  postMessage({ complete: true, anyLossy, truncated: anyTruncated, warnings: [...warnings] });
+  const overallQuality = anyTruncated ? 'incomplete' : (anyLossy ? 'adaptive' : 'exact');
+  postMessage({ complete: true, anyLossy, truncated: anyTruncated, quality: overallQuality, layerStats, warnings: [...warnings] });
 }
 
-function prepareFull(visibleIndices) {
+function prepareFull(visibleIndices, gpuBudget, prepLimits) {
   const indices = visibleIndices?.length
     ? visibleIndices
     : model.layers.map((_, i) => i);
-  prepareIndices(indices);
+  prepareIndices(indices, gpuBudget, prepLimits);
 }
 
 async function ensureParsed(file, meta) {
@@ -1165,15 +1407,15 @@ async function ensureParsed(file, meta) {
   };
 }
 
-async function prepareAssigned(file, meta, indices) {
+async function prepareAssigned(file, meta, indices, gpuBudget, prepLimits) {
   await ensureParsed(file, meta);
-  prepareIndices(indices);
+  prepareIndices(indices, gpuBudget, prepLimits);
 }
 
 onmessage=async ({data:request})=>{
   try {
-    if(request.prepareLayers) return await prepareAssigned(request.file, request.modelMeta, request.prepareLayers);
-    if(request.full) return prepareFull(request.visibleIndices);
+    if(request.prepareLayers) return await prepareAssigned(request.file, request.modelMeta, request.prepareLayers, request.gpuBudget, request.prepLimits);
+    if(request.full) return prepareFull(request.visibleIndices, request.gpuBudget, request.prepLimits);
     if(request.windows) {
       if (request.modelMeta && request.file) await ensureParsed(request.file, request.modelMeta);
       const results=request.windows.map(row=>render(row,request.detail));

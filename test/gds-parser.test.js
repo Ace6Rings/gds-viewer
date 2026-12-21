@@ -1091,6 +1091,178 @@ test('large 400 MB+ GDSII limits and clear maxRecords / OOM diagnostics', async 
   );
 });
 
+test('GDS-030: single-pass GeometryIndex compaction drops fine then coarse tiers and reports adaptive quality', async () => {
+  const { context } = createWorkerHarness();
+  vm.runInContext('model = { width: 100, height: 100, origin: [0, 0], unit: 1, layers: [{ pair: "1/0" }] }', context);
 
+  // Budget fits ~3 rects (12 floats) plus 1 small path (7 floats): 20 floats total.
+  const idx = vm.runInContext('new GeometryIndex(20, 0)', context);
+  idx.fillRect(0, 0, 3.0, 3.0);     // macro (4 floats)
+  idx.fillRect(1, 0, 0.8, 0.8);     // coarse (4 floats)
+  idx.fillRect(2, 0, 0.1, 0.1);     // fine (4 floats)
+  idx.beginPath();
+  idx.lineWidth = 0.05;
+  idx.lineCap = 'butt';
+  idx.moveTo(50, 50);
+  idx.lineTo(50.1, 50);             // fine path in separate bucket (7 floats)
+  idx.fill(0.05);
+  assert.equal(idx.totalFloats, 19);
+  assert.equal(idx.groups.size, 2);
 
+  // Adding another fine rect exceeds 20 floats -> triggers compactTo(COARSE_SIZE) dropping fine rect + tiny path + empty bucket.
+  idx.fillRect(3, 0, 1.0, 1.0);     // coarse (4 floats)
+  assert.equal(idx.minSize, 0.45);
+  assert.equal(idx.compactions, 1);
+  assert.equal(idx.totalFloats, 12); // macro(4) + coarse(4) + coarse(4)
+  assert.equal(idx.groups.size, 1);  // tiny path bucket removed
 
+  // Adding 3 macro rects triggers compactTo(MACRO_SIZE) dropping coarse tier.
+  idx.fillRect(4, 0, 3.0, 3.0);
+  idx.fillRect(5, 0, 3.0, 3.0);
+  idx.fillRect(6, 0, 3.0, 3.0);
+  assert.equal(idx.minSize, 2.0);
+  assert.equal(idx.compactions, 2);
+  assert.equal(idx.totalFloats, 16); // 4 macro rects
+
+  // Still fits inside budget? Adding two more macro rects throws TooLargeError.
+  idx.fillRect(7, 0, 3.0, 3.0);
+  assert.throws(() => idx.fillRect(8, 0, 3.0, 3.0), err => err.name === 'TooLargeError');
+
+  // Verify progressive chunk release on pack()
+  const packed = idx.pack();
+  assert.equal(packed.geometry.minSize, 2.0);
+  assert.equal(packed.geometry.macroEnd, 20);
+  assert.equal(packed.geometry.coarseEnd, 20);
+  assert.equal(packed.geometry.fineEnd, 20);
+  assert.equal(packed.compactions, 2);
+  assert.equal(idx.groups.size, 0);
+
+  // Verify packLayerAdaptive traverses once and returns quality: 'adaptive' after in-place compaction.
+  const rects = [
+    ...makeRect(1, 0, 0, 0, 5000, 5000),      // macro (5.0)
+    ...makeRect(1, 0, 6000, 0, 6100, 100),    // fine (0.1)
+    ...makeRect(1, 0, 7000, 0, 7100, 100),    // fine (0.1)
+    ...makeRect(1, 0, 8000, 0, 8100, 100),    // fine (0.1)
+  ];
+  const buf = makeLib(makeCell('TOP', rects));
+  await vm.runInContext('parse', context)(makeFile(buf));
+  vm.runInContext(`
+    root = cells.get("TOP");
+    measure(root);
+    model = { origin: [0, 0], unit: 0.001, width: 20, height: 20, layers: [{ pair: '1/0' }] };
+  `, context);
+  const adapted = vm.runInContext('packLayerAdaptive("1/0", [0, 0], 0.001, 12)', context);
+  assert.ok(!adapted.tooLarge);
+  assert.equal(adapted.quality, 'adaptive');
+  assert.ok(adapted.compactions >= 1);
+  assert.ok(adapted.stats.visits > 0);
+});
+
+test('GDS-031: negotiatePrepBudget honors GPU budget without floor inflation and exhausts cleanly', async () => {
+  const { context, posted } = createWorkerHarness();
+  const smallGpu = vm.runInContext('negotiatePrepBudget({ budgetBytes: 400, maxLayerBufferBytes: 200 })', context);
+  assert.equal(smallGpu.maxTotalFloats, Math.floor((400 * 0.9) / 4));
+  assert.equal(smallGpu.maxLayerFloats, Math.floor((200 * 0.9) / 4));
+
+  // Aggregate budget smaller than needed for 4 layers of macro rects must fall back cleanly.
+  const elements = [];
+  for (let l = 1; l <= 4; l++) {
+    for (let i = 0; i < 6; i++) {
+      elements.push(...makeRect(l, 0, i * 4000, 0, i * 4000 + 3000, 3000));
+    }
+  }
+  const buf = makeLib(makeCell('TOP', elements));
+  await vm.runInContext('parse', context)(makeFile(buf));
+  vm.runInContext(`
+    root = cells.get("TOP");
+    measure(root);
+    model = {
+      origin: [0, 0],
+      unit: 0.001,
+      width: 30,
+      height: 10,
+      layers: [{ pair: '1/0' }, { pair: '2/0' }, { pair: '3/0' }, { pair: '4/0' }],
+    };
+  `, context);
+
+  // 160 bytes total => 36 floats total => ~9 floats/layer, cannot hold 6 macro rects (24 floats) per layer.
+  vm.runInContext('prepareIndices([0, 1, 2, 3], { budgetBytes: 160, maxLayerBufferBytes: 160 })', context);
+  const fallback = posted.find(m => m.tooLarge);
+  assert.ok(fallback, 'expected tooLarge fallback message');
+  assert.match(fallback.reason, /budget|macro/i);
+  assert.equal(posted.some(m => m.complete), false);
+});
+
+test('GDS-032: app.js stopWorkers terminates active worker and resets queue, layout.js caps prewarm retries', () => {
+  const appCode = fs.readFileSync(path.join(rootDir, 'app.js'), 'utf8');
+  const layoutCode = fs.readFileSync(path.join(rootDir, 'assets', 'layout.js'), 'utf8');
+
+  assert.match(appCode, /function releaseWorker\(\)\s*\{[\s\S]*?tail = Promise\.resolve\(\);[\s\S]*?currentWorker\.terminate\(\);/);
+  assert.match(appCode, /cancelPool = releaseWorker;/);
+  assert.match(appCode, /model\.stopWorkers = \(\) => \{\s*releaseWorker\(\);\s*\};/);
+  assert.match(layoutCode, /\(item\.attempts \|\| 0\) < 2/);
+});
+
+test('GDS-033 / GDS-036: prepareIndices emits structured prepProgress, enforces deadlines, and reports fidelity', async () => {
+  const { context, posted } = createWorkerHarness();
+  const buf = makeLib(makeCell('TOP', [
+    ...makeRect(1, 0, 0, 0, 5000, 5000),
+    ...makeRect(2, 0, 0, 0, 5000, 5000),
+  ]));
+  await vm.runInContext('parse', context)(makeFile(buf));
+  vm.runInContext(`
+    root = cells.get("TOP");
+    measure(root);
+    model = {
+      origin: [0, 0],
+      unit: 0.001,
+      width: 10,
+      height: 10,
+      layers: [{ pair: '1/0' }, { pair: '2/0' }],
+    };
+  `, context);
+
+  // Exact run: verifies telemetry fields and overall quality: 'exact'.
+  vm.runInContext('prepareIndices([0, 1], { budgetBytes: 1048576, maxLayerBufferBytes: 1048576 })', context);
+  const progressEvents = posted.filter(m => m.prepProgress).map(m => m.prepProgress);
+  assert.ok(progressEvents.length >= 4);
+  for (const ev of progressEvents) {
+    assert.equal(typeof ev.doneLayers, 'number');
+    assert.equal(ev.totalLayers, 2);
+    assert.ok(ev.pair === '1/0' || ev.pair === '2/0');
+    assert.ok(['traversal', 'compacting', 'packing', 'transfer', 'fallback'].includes(ev.stage));
+  }
+  const done = posted.find(m => m.complete);
+  assert.ok(done);
+  assert.equal(done.quality, 'exact');
+  assert.equal(done.anyLossy, false);
+  assert.equal(done.truncated, false);
+
+  // Incomplete run via tight render shape budget (2 shapes on layer 1/0 with maxRenderShapes: 1).
+  posted.length = 0;
+  vm.runInContext('cells.clear();', context);
+  const twoShapeBuf = makeLib(
+    makeCell('TOP', [
+      ...makeRect(1, 0, 0, 0, 5000, 5000),
+      ...makeRect(1, 0, 6000, 0, 9000, 5000),
+      ...makeRect(2, 0, 0, 0, 5000, 5000),
+    ]),
+  );
+  await vm.runInContext('parse', context)(makeFile(twoShapeBuf));
+  vm.runInContext('root = cells.get("TOP"); measure(root);', context);
+  vm.runInContext('prepareIndices([0, 1], { budgetBytes: 1048576, maxLayerBufferBytes: 1048576 }, { maxRenderShapes: 1 })', context);
+  const incompleteDone = posted.find(m => m.complete);
+  assert.ok(incompleteDone);
+  assert.equal(incompleteDone.truncated, true);
+  assert.equal(incompleteDone.quality, 'incomplete');
+
+  // Deadline exceeded run via maxTotalMs: 0.
+  posted.length = 0;
+  vm.runInContext('prepareIndices([0, 1], { budgetBytes: 1048576, maxLayerBufferBytes: 1048576 }, { maxTotalMs: 0 })', context);
+  const timedOut = posted.find(m => m.tooLarge);
+  assert.ok(timedOut);
+  assert.match(timedOut.reason, /time budget/i);
+  const fallbackProgress = posted.find(m => m.prepProgress?.stage === 'fallback')?.prepProgress;
+  assert.ok(fallbackProgress);
+  assert.equal(fallbackProgress.quality, 'fallback');
+});

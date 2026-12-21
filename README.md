@@ -43,6 +43,7 @@ This repository ships the **browser-only** Express/WebAssembly edition (`server.
 - **Adaptive GPU memory budgets**: Full-detail WebGL2 layer buffers are capped conservatively using `navigator.deviceMemory`:
   - Devices reporting `<= 4 GiB` (or unknown): **128 MiB** per layer / **256 MiB** combined budget.
   - Devices reporting `> 4 GiB`: **256 MiB** per layer / **512 MiB** combined budget.
+- **Bounded full-detail preparation**: Worker preparation negotiates 90% of the active GPU budget, compacts layers in a single pass (dropping fine then coarse tiers in place instead of re-traversing), frees source chunks progressively during packing, enforces per-layer (**15s**) and total (**45s**) time bounds, terminates active workers immediately when switching to Performance mode, and reports explicit `exact`, `adaptive`, `incomplete`, or `fallback` status.
 - **Performance mode**: Draws visible viewports on demand without allocating the full-detail geometry index in memory.
 
 ## Layer stack presets

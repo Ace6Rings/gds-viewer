@@ -342,6 +342,8 @@ async function buildLocal(file, options, v) {
       let workerNeedsFile = false;
       let nextRequestId = 1;
       const pendingRequests = new Map();
+      // Serialize mode changes with any viewport request still in flight.
+      let tail = Promise.resolve();
       function rejectPending(err) {
         if (!pendingRequests.size) return;
         for (const reject of pendingRequests.values()) reject(err);
@@ -356,6 +358,7 @@ async function buildLocal(file, options, v) {
       }
       function releaseWorker() {
         rejectPending(cancelledError());
+        tail = Promise.resolve();
         if (currentWorker) {
           currentWorker.terminate();
           if (activeWorker === currentWorker) activeWorker = null;
@@ -363,10 +366,8 @@ async function buildLocal(file, options, v) {
           workerNeedsFile = true;
         }
       }
-      cancelPool = () => rejectPending(cancelledError());
-      // Serialize mode changes with any viewport request still in flight.
-      let tail = Promise.resolve();
-      function request(payload, progress) {
+      cancelPool = releaseWorker;
+      function request(payload, progress, onStatus) {
         const result = tail.then(() => new Promise((resolve, reject) => {
           if (v !== version) return reject(cancelledError());
           const id = nextRequestId++;
@@ -381,8 +382,24 @@ async function buildLocal(file, options, v) {
           pendingRequests.set(id, reject);
           w.onmessage = ({ data }) => {
             if (data.error) settle(reject, Error(data.error));
-            else if (data.tooLarge) settle(resolve, { tooLarge: true });
-            else if (data.geometry) {
+            else if (data.prepProgress) {
+              workerNeedsFile = false;
+              onStatus?.(data.prepProgress);
+            } else if (data.message) {
+              if (v === version) notice(data.message, true, data.percent ?? null);
+            } else if (data.tooLarge) {
+              workerNeedsFile = false;
+              if (data.warnings?.length && v === version) {
+                notice(data.warnings.join(' · '));
+              }
+              settle(resolve, {
+                tooLarge: true,
+                reason: data.reason,
+                layerIndex: data.layerIndex,
+                pair: data.pair,
+                layerStats: data.layerStats,
+              });
+            } else if (data.geometry) {
               workerNeedsFile = false;
               const idx = data.layerIndex ?? full.length;
               full[idx] = data.geometry;
@@ -393,7 +410,15 @@ async function buildLocal(file, options, v) {
               if (data.warnings?.length && v === version) {
                 notice(data.warnings.join(' · '));
               }
-              settle(resolve, data.complete ? full : data.results);
+              if (data.complete) {
+                full.quality = data.quality;
+                full.anyLossy = data.anyLossy;
+                full.truncated = data.truncated;
+                full.layerStats = data.layerStats;
+                settle(resolve, full);
+              } else {
+                settle(resolve, data.results);
+              }
             }
           };
           w.onmessageerror = () => settle(reject, Error('Browser renderer returned invalid data.'));
@@ -408,24 +433,21 @@ async function buildLocal(file, options, v) {
         return result;
       }
       model.render = windows => request({ windows, detail: true });
-      model.prepare = (progress, visibleIndices) => {
+      model.prepare = (progress, visibleIndices, gpuBudget, onStatus) => {
         const indices = visibleIndices?.length ? visibleIndices : modelMeta.pairs.map((_, i) => i);
         const payload = currentWorker && !workerNeedsFile
-          ? { full: true, visibleIndices: indices }
-          : { prepareLayers: indices };
-        return request(payload, progress).then(res => {
+          ? { full: true, visibleIndices: indices, gpuBudget }
+          : { prepareLayers: indices, gpuBudget };
+        return request(payload, progress, onStatus).then(res => {
           // All visible layers are now resident in GPU VRAM: terminate the worker
           // immediately to reclaim the entire parsed GDSII WASM + JS heap.
+          // On tooLarge fallback, keep the parsed worker alive so viewport streaming is instant.
           if (res && !res.tooLarge) releaseWorker();
           return res;
         });
       };
       model.stopWorkers = () => {
-        if (cancelPool) {
-          const fn = cancelPool;
-          cancelPool = null;
-          fn();
-        }
+        releaseWorker();
       };
       window.localModel = model;
       show(file.name, job.size);

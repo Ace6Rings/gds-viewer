@@ -833,6 +833,19 @@
     button('expand').focus({ preventScroll: true });
   };
 
+  function formatPrepStatus(status) {
+    const parts = [status.pair, status.stage];
+    if (status.shapes > 0) {
+      parts.push(status.shapes >= 1e6 ? (status.shapes / 1e6).toFixed(1) + 'M shapes' : status.shapes.toLocaleString() + ' shapes');
+    }
+    if (status.budgetBytes > 0 && status.allocatedBytes > 0) {
+      const usedMb = Math.round(status.allocatedBytes / 1048576);
+      const maxMb = Math.round(status.budgetBytes / 1048576);
+      parts.push(usedMb + '/' + maxMb + ' MiB');
+    }
+    if (status.quality && status.quality !== 'exact') parts.push(status.quality);
+    return 'Preparing full detail · ' + status.doneLayers + '/' + status.totalLayers + ' (' + parts.join(' · ') + ')';
+  }
   async function prepareDetail() {
     if (!gdsModel.local) return;
     if (mode.checked) {
@@ -844,10 +857,27 @@
     const progress=(n, total=visibleCount)=>{
       if(!mode.checked) quality('Preparing full detail · '+n+'/'+total);
     };
+    const onStatus = status => {
+      if (!mode.checked && status) quality(formatPrepStatus(status));
+    };
     progress(0, visibleCount);
     try {
-      await layout.prepare(progress);
-      quality('');
+      const outcome = await layout.prepare(progress, onStatus);
+      if (outcome?.cancelled || mode.checked) return;
+      if (outcome?.tooLarge) {
+        if (outcome.reason) console.warn(outcome.reason);
+        mode.checked = true;
+        quality('Full detail too large · Performance mode');
+        requestDraw();
+        return;
+      }
+      if (outcome?.quality === 'incomplete') {
+        quality('Partial full detail · zoom for exact');
+      } else if (outcome?.quality === 'adaptive') {
+        quality('Adaptive full detail');
+      } else {
+        quality('');
+      }
     } catch(error) {
       if (error?.cancelled) return;
       console.warn(error);

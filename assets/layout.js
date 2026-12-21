@@ -457,11 +457,15 @@ function createLayoutRenderer(redraw) {
   function drainPrewarm() {
     prewarmScheduled = false;
     while (prewarmQueue.length) {
-      const { index, entry } = prewarmQueue.shift();
+      const item = prewarmQueue.shift();
+      const { index, entry } = item;
       if (layers[index]?.full === entry && entry.rects?.byteLength && gpu) {
         if (gpu.prewarmLayer(layers[index], entry.rects)) {
           // Free the duplicate JS copy once the layer resides in GPU VRAM.
           entry.rects = null;
+        } else if ((item.attempts || 0) < 2) {
+          item.attempts = (item.attempts || 0) + 1;
+          prewarmQueue.push(item);
         }
         break;
       }
@@ -483,16 +487,21 @@ function createLayoutRenderer(redraw) {
       if (gpu.prewarmLayer(layers[i], entry.rects)) {
         entry.rects = null;
       } else {
-        prewarmQueue.push({ index: i, entry });
+        prewarmQueue.push({ index: i, entry, attempts: 1 });
         schedulePrewarm();
       }
     }
   }
-  function prepare(progress) {
-    if (fullReady || fullFallback) return Promise.resolve();
+  function prepare(progress, onStatus) {
+    if (fullReady) return Promise.resolve({ tooLarge: false, quality: layers.some(l => l.full?.quality === 'incomplete') ? 'incomplete' : (layers.some(l => l.full?.quality === 'adaptive') ? 'adaptive' : 'exact') });
+    if (fullFallback) return Promise.resolve({ tooLarge: true, quality: 'fallback' });
     const visibleIndices = layers.filter(l => l.visible).map(l => l.index);
     const total = visibleIndices.length;
     const myEpoch = prepEpoch;
+    const gpuStats = gpu?.getMemoryStats?.();
+    const gpuBudget = gpuStats
+      ? { budgetBytes: gpuStats.budgetBytes, maxLayerBufferBytes: gpuStats.maxLayerBufferBytes }
+      : undefined;
     if (!preparing) preparing = gdsModel.prepare((count, layerIndex, geometry) => {
       if (myEpoch !== prepEpoch) return;
       if (geometry && typeof layerIndex === 'number' && !layers[layerIndex].full) {
@@ -500,8 +509,11 @@ function createLayoutRenderer(redraw) {
         redraw();
       }
       progress(count, total);
-    }, visibleIndices).then(all => {
+    }, visibleIndices, gpuBudget, status => {
       if (myEpoch !== prepEpoch) return;
+      onStatus?.(status);
+    }).then(all => {
+      if (myEpoch !== prepEpoch) return { cancelled: true };
       if (all?.tooLarge) {
         // Free partial full-detail memory immediately and stream exact viewports.
         for (const layer of layers) layer.full = null;
@@ -510,13 +522,19 @@ function createLayoutRenderer(redraw) {
         fullFallback = true;
         fullReady = false;
         redraw();
-        return;
+        return { tooLarge: true, reason: all.reason, quality: 'fallback' };
       }
       layers.forEach((layer, i) => {
         if (!layer.full && all[i]) attachFullLayer(i, all[i]);
       });
       fullReady = true;
       redraw();
+      return {
+        tooLarge: false,
+        quality: all.quality || (all.truncated ? 'incomplete' : (all.anyLossy ? 'adaptive' : 'exact')),
+        anyLossy: !!all.anyLossy,
+        truncated: !!all.truncated,
+      };
     }).finally(() => { if (myEpoch === prepEpoch) preparing = null; });
     return preparing;
   }
