@@ -164,6 +164,7 @@
   };
   function showOptions(open) {
     togglePicker(false);
+    if (open && !capturePanel.hidden) showCapture(false);
     customize.setAttribute('aria-expanded', open);
     options.hidden = !open;
     if (open) button('dismiss').focus({preventScroll:true});
@@ -180,6 +181,7 @@
 
   function togglePicker(open) {
     if (open && !options.hidden) showOptions(false);
+    if (open && !capturePanel.hidden) showCapture(false);
     list.classList.toggle('open',open);
     picker.setAttribute('aria-expanded',open);
   }
@@ -188,6 +190,9 @@
     if (e.key === 'Escape' && !options.hidden) {
       e.preventDefault();
       showOptions(false);
+    } else if (e.key === 'Escape' && !capturePanel.hidden) {
+      e.preventDefault();
+      showCapture(false);
     } else if (e.key === 'Escape' && list.classList.contains('open')) {
       e.preventDefault();
       togglePicker(false);
@@ -356,70 +361,78 @@
   }
   stripes.putImageData(grain, 0, 0);
 
-  function drawWalls(top, drop, scale, dpr) {
-    ctx.save();
-    ctx.beginPath();
-    for (const [x, y] of top) ctx.lineTo(x, y + drop);
-    ctx.closePath();
-    ctx.fillStyle = '#121819';
+  function drawWalls(top, drop, scale, dpr, targetCtx = ctx, highQuality = false) {
+    const lite = highQuality ? false : mode.checked;
+    targetCtx.save();
+    targetCtx.beginPath();
+    for (const [x, y] of top) targetCtx.lineTo(x, y + drop);
+    targetCtx.closePath();
+    targetCtx.fillStyle = '#121819';
     // Skip expensive full-slab Gaussian shadow blurs while actively zooming.
-    if (!zoomGoal) {
+    if (highQuality || !zoomGoal) {
       // A broad cast shadow and a narrower, darker contact shadow at the base.
       const spread = Math.min(30, 42 * scale) * dpr;
-      ctx.shadowColor = 'rgba(16, 25, 33, .37)';
-      ctx.shadowBlur = mode.checked ? 6 : spread;
-      ctx.shadowOffsetY = spread * 0.56;
-      ctx.shadowOffsetX = -spread * 0.3;
-      ctx.fill();
-      if (!mode.checked) {
-        ctx.shadowBlur = spread * 0.24;
-        ctx.shadowOffsetX = 0;
-        ctx.shadowOffsetY = spread * 0.08;
-        ctx.shadowColor = 'rgba(12, 21, 29, .52)';
-        ctx.fill();
+      targetCtx.shadowColor = 'rgba(16, 25, 33, .37)';
+      targetCtx.shadowBlur = lite ? 6 : spread;
+      targetCtx.shadowOffsetY = spread * 0.56;
+      targetCtx.shadowOffsetX = -spread * 0.3;
+      targetCtx.fill();
+      if (!lite) {
+        targetCtx.shadowBlur = spread * 0.24;
+        targetCtx.shadowOffsetX = 0;
+        targetCtx.shadowOffsetY = spread * 0.08;
+        targetCtx.shadowColor = 'rgba(12, 21, 29, .52)';
+        targetCtx.fill();
       }
     } else {
-      ctx.fill();
+      targetCtx.fill();
     }
-    ctx.restore();
+    targetCtx.restore();
 
     for (let i = 0; i < 4; ++i) {
       const [x, y] = top[i], [nx, ny] = top[(i + 1) % 4];
       if (nx >= x || drop < 0.01) continue;
       const length = i % 2 ? height : width;
-      const normalX = (ny - y) / (length * scale * Math.cos(tilt));
+      const normalX = (ny - y) / (length * scale * Math.cos(camTiltFor(highQuality)));
       const normalY = (x - nx) / (length * scale);
       const brightness = Math.max(0, normalY * 0.65 - normalX * 0.76);
-      ctx.save();
-      ctx.transform(nx - x, ny - y, 0, drop + 0.45, x, y - 0.45);
-      ctx.fillStyle = '#080b10';
-      ctx.fillRect(0, 0, 1, 1);
-      ctx.globalAlpha = 0.35 + 0.65 * brightness;
-      ctx.drawImage(edge, 0, 0, Math.min(edge.width,length*2), edge.height, 0, 0, 1, 1);
-      ctx.globalAlpha = 1;
-      const wall = ctx.createLinearGradient(0, 0, 0, 1);
+      targetCtx.save();
+      targetCtx.transform(nx - x, ny - y, 0, drop + 0.45, x, y - 0.45);
+      targetCtx.fillStyle = '#080b10';
+      targetCtx.fillRect(0, 0, 1, 1);
+      targetCtx.globalAlpha = 0.35 + 0.65 * brightness;
+      targetCtx.drawImage(edge, 0, 0, Math.min(edge.width,length*2), edge.height, 0, 0, 1, 1);
+      targetCtx.globalAlpha = 1;
+      const wall = targetCtx.createLinearGradient(0, 0, 0, 1);
       wall.addColorStop(0, '#060811');
       wall.addColorStop(0.025, '#c9d0c589');
       wall.addColorStop(0.055, '#12181d');
       wall.addColorStop(0.11, '#29344722');
       wall.addColorStop(0.76, '#08091622');
       wall.addColorStop(1, '#020408ba');
-      ctx.fillStyle = wall;
-      ctx.fillRect(0, 0, 1, 1);
-      if (!mode.checked) {
+      targetCtx.fillStyle = wall;
+      targetCtx.fillRect(0, 0, 1, 1);
+      if (!lite) {
         const center = 0.5 + 0.7 * normalX + lightX * 0.28;
-        const shine = ctx.createLinearGradient(center - 0.42, 0, center + 0.42, 0);
+        const shine = targetCtx.createLinearGradient(center - 0.42, 0, center + 0.42, 0);
         shine.addColorStop(0, '#9fb8c000');
         shine.addColorStop(0.5, '#afc4cc30');
         shine.addColorStop(1, '#88999900');
-        ctx.fillStyle = shine;
-        ctx.fillRect(0, 0, 1, 1);
+        targetCtx.fillStyle = shine;
+        targetCtx.fillRect(0, 0, 1, 1);
       }
-      ctx.restore();
+      targetCtx.restore();
     }
   }
+  let wallTiltOverride = null;
+  function camTiltFor(highQuality) {
+    return highQuality && wallTiltOverride !== null ? wallTiltOverride : tilt;
+  }
 
-  function reflectLight(scale, strength = 1, ctx = canvas.getContext('2d')) {
+  function reflectLight(scale, strength = 1, ctx = canvas.getContext('2d'), cam = null) {
+    const a = cam ? cam.angle : angle;
+    const tl = cam ? cam.tilt : tilt;
+    const lite = cam?.highQuality ? false : mode.checked;
     // Resolved metal already carries its own specular highlights.
     strength *= 0.84 - 0.55 * smooth((scale - 0.75) / 4);
     ctx.save();
@@ -428,7 +441,7 @@
     ctx.clip();
     // Orient the lighting in the room, independently of the rotating die.
     ctx.translate(width / 2, height / 2);
-    ctx.rotate(-angle);
+    ctx.rotate(-a);
     const radius = Math.hypot(width, height) / 2;
     function coat(blend, gradient, opacity = 1) {
       const alpha = opacity * strength;
@@ -440,16 +453,16 @@
     }
 
     // The apparent colour of the passivation changes with the viewing angle.
-    const shift = 185 * Math.sin(2 * angle) + 230 * (tilt - 0.76) + lightX * 210;
+    const shift = 185 * Math.sin(2 * a) + 230 * (tl - 0.76) + lightX * 210;
     const film = ctx.createLinearGradient(-780 + shift, -170, 780 + shift, 170);
     strength *= layout.finish.reflectionStrength ?? 1;
     [0,.25,.48,.75,1].forEach((stop,i) => film.addColorStop(stop,layout.finish.reflection[i]));
     coat('soft-light', film, 0.67);
-    coat('screen', film, 0.07 + 0.24 * (1 - Math.cos(tilt)) ** 4);
+    coat('screen', film, 0.07 + 0.24 * (1 - Math.cos(tl)) ** 4);
 
     // A broad softbox and a narrow strip light. Colour dodge keeps the
     // brightest reflections on the metal instead of bleaching the dark gaps.
-    const beam = 330 + lightX * 410 + lightY * 140 + 680 * (0.76 - tilt);
+    const beam = 330 + lightX * 410 + lightY * 140 + 680 * (0.76 - tl);
     const key = ctx.createLinearGradient(beam - 440, -85, beam + 440, 85);
     key.addColorStop(0, '#beaaff00');
     key.addColorStop(0.25, '#dac9fc40');
@@ -457,8 +470,8 @@
     key.addColorStop(0.54, '#fffdfcab');
     key.addColorStop(0.68, '#ffdfeb49');
     key.addColorStop(1, '#cea3db00');
-    coat(mode.checked ? 'screen' : 'color-dodge', key, mode.checked ? 0.43 : 0.54);
-    if (!mode.checked) {
+    coat(lite ? 'screen' : 'color-dodge', key, lite ? 0.43 : 0.54);
+    if (!lite) {
       coat('screen', key, 0.28);
       // Low, crosswise reflected light gives the unlit metal contrast
       // without turning the dark channels between traces white.
@@ -894,10 +907,310 @@
     prepareDetail();
     requestDraw();
   };
+  const CAPTURE_W = 3840;
+  const CAPTURE_H = 2160;
+  const screenshotBtn = button('screenshot');
+  const capturePanel = die.querySelector('#die-capture');
+  const captureClose = button('capture-close');
+  const captureRun = button('capture-run');
+  const captureBg = capturePanel.querySelector('input[name="capture-bg"]');
+  const captureLabel = capturePanel.querySelector('input[name="capture-label"]');
+  const captureViews = capturePanel.querySelectorAll('.die-capture-views button');
+  const captureStatus = capturePanel.querySelector('.die-capture-status');
+  const captureResults = capturePanel.querySelector('.die-capture-results');
+  let captureMode = 'both';
+  let captureBusy = false;
+  let captureUrls = [];
+
+  function revokeCaptureUrls() {
+    for (const url of captureUrls) URL.revokeObjectURL(url);
+    captureUrls = [];
+  }
+  function updateCaptureMode(next) {
+    captureMode = next;
+    for (const b of captureViews) b.setAttribute('aria-pressed', b.value === next);
+    captureRun.textContent = next === 'both' ? 'Capture both 4K PNGs' : 'Capture 4K PNG';
+  }
+  function showCapture(open) {
+    if (open) {
+      if (!options.hidden) showOptions(false);
+      togglePicker(false);
+    }
+    capturePanel.hidden = !open;
+    screenshotBtn.setAttribute('aria-expanded', open);
+    if (open) captureClose.focus({ preventScroll: true });
+    else screenshotBtn.focus({ preventScroll: true });
+  }
+  screenshotBtn.onclick = () => showCapture(capturePanel.hidden);
+  captureClose.onclick = () => showCapture(false);
+  for (const b of captureViews) b.onclick = () => updateCaptureMode(b.value);
+  die.addEventListener('pointerdown', e => {
+    if (!captureBusy && !capturePanel.hidden && !capturePanel.contains(e.target) && !screenshotBtn.contains(e.target)) {
+      showCapture(false);
+    }
+  });
+  window.addEventListener('pagehide', revokeCaptureUrls);
+
+  function sanitizeFilename(raw) {
+    return (raw || 'chip-layout').trim().replace(/[^a-z0-9._-]+/gi, '-').replace(/^-+|-+$/g, '') || 'chip-layout';
+  }
+  function formatFileSize(bytes) {
+    if (bytes >= 1048576) return (bytes / 1048576).toFixed(1) + ' MB';
+    return Math.max(1, Math.round(bytes / 1024)) + ' KB';
+  }
+  function resolveCaptureCamera(viewKind) {
+    if (viewKind === 'exploded') {
+      if (exploded) {
+        return { angle, tilt, fitAngle, fitTilt, zoom, panX, panY, gap: 1, solo };
+      }
+      return { ...stackView, fitAngle: stackView.angle, fitTilt: stackView.tilt, zoom: 1, panX: 0, panY: 0, gap: 1, solo: -1 };
+    }
+    if (!exploded && solo < 0) {
+      return { angle, tilt, fitAngle, fitTilt, zoom, panX, panY, gap: 0, solo: -1 };
+    }
+    const baseCam = savedView || assembledView;
+    return {
+      angle: baseCam.angle,
+      tilt: baseCam.tilt,
+      fitAngle: baseCam.angle,
+      fitTilt: baseCam.tilt,
+      zoom: baseCam.zoom ?? 1,
+      panX: baseCam.panX ?? 0,
+      panY: baseCam.panY ?? 0,
+      gap: 0,
+      solo: -1,
+    };
+  }
+  function drawBackground(targetCtx, w, h, dark) {
+    targetCtx.save();
+    targetCtx.translate(w * 0.48, h * 0.38);
+    targetCtx.scale(w * 0.52, h * 0.62);
+    const bg = targetCtx.createRadialGradient(0, 0, 0, 0, 0, 1);
+    bg.addColorStop(0, dark ? '#192826' : '#ffffff');
+    bg.addColorStop(1, dark ? '#080e10' : '#f1f5f3');
+    targetCtx.fillStyle = bg;
+    targetCtx.fillRect(-2, -2, 4, 4);
+    targetCtx.restore();
+  }
+  function drawCaptureOverlay(targetCtx, w, h, dark, viewKind, density) {
+    const titleNode = die.querySelector('figcaption');
+    const rawTitle = (titleNode?.textContent || 'GDS Layout').replace(/\s+/g, ' ').trim();
+    const label = rawTitle + ' · ' + (viewKind === 'exploded' ? 'Exploded' : 'Assembled');
+    const panelBg = dark ? 'rgba(19, 31, 30, 0.90)' : 'rgba(249, 251, 250, 0.90)';
+    const border = dark ? '#40504e' : '#ced6d3';
+    const ink = dark ? '#e0ede8' : '#263832';
+    const pad = 48;
+
+    targetCtx.save();
+    targetCtx.font = '600 32px "Open Sans", "Segoe UI", system-ui, sans-serif';
+    const textW = targetCtx.measureText(label).width;
+    targetCtx.fillStyle = panelBg;
+    targetCtx.strokeStyle = border;
+    targetCtx.lineWidth = 2;
+    targetCtx.fillRect(pad, pad, textW + 48, 66);
+    targetCtx.strokeRect(pad, pad, textW + 48, 66);
+    targetCtx.fillStyle = ink;
+    targetCtx.textBaseline = 'middle';
+    targetCtx.fillText(label, pad + 24, pad + 33);
+
+    const physicalScale = density / gdsModel.umPerUnit;
+    if (physicalScale > 0 && Number.isFinite(physicalScale)) {
+      const targetBarPx = 246;
+      const decade = 10 ** Math.floor(Math.log10(targetBarPx / physicalScale));
+      const length = [5, 2, 1].find(n => n * decade * physicalScale <= targetBarPx + 0.01) * decade;
+      const barPx = length * physicalScale;
+      const scaleText = Number(length.toPrecision(3)) + ' \u00b5m';
+      targetCtx.font = '500 28px "Open Sans", "Segoe UI", system-ui, sans-serif';
+      const boxW = Math.max(barPx + 40, targetCtx.measureText(scaleText).width + 40);
+      const boxH = 74;
+      const bx = pad;
+      const by = h - pad - boxH;
+      targetCtx.fillStyle = panelBg;
+      targetCtx.fillRect(bx, by, boxW, boxH);
+      targetCtx.strokeStyle = border;
+      targetCtx.strokeRect(bx, by, boxW, boxH);
+      targetCtx.fillStyle = ink;
+      targetCtx.textAlign = 'center';
+      targetCtx.textBaseline = 'top';
+      targetCtx.fillText(scaleText, bx + boxW / 2, by + 12);
+      const lineX = bx + (boxW - barPx) / 2;
+      const lineY = by + 56;
+      targetCtx.strokeStyle = ink;
+      targetCtx.lineWidth = 3;
+      targetCtx.beginPath();
+      targetCtx.moveTo(lineX, lineY - 10);
+      targetCtx.lineTo(lineX, lineY);
+      targetCtx.lineTo(lineX + barPx, lineY);
+      targetCtx.lineTo(lineX + barPx, lineY - 10);
+      targetCtx.stroke();
+    }
+    targetCtx.restore();
+  }
+  async function renderCapturePng(viewKind, { includeBg, includeLabel }) {
+    const w = CAPTURE_W, h = CAPTURE_H;
+    const cam = resolveCaptureCamera(viewKind);
+    const refH = Math.max(1, canvas.clientHeight || 720);
+    const refDpr = h / refH;
+    const panScale = (w / Math.max(1, canvas.clientWidth || 1280) + h / refH) / 2;
+    const c = Math.cos(cam.angle), s = Math.sin(cam.angle);
+    const t = Math.cos(cam.tilt), u = Math.sin(cam.tilt);
+    const amount = smooth(cam.tilt / .48) * smooth(cam.gap);
+    const spacing = cam.gap * smooth(cam.tilt / .48) * (1050 / Math.max(1, layout.layers.filter(l => l.role !== 'via').length)) * spacingControl.valueAsNumber / 100;
+    const stack = [];
+    let base = 0;
+    layout.layers.forEach((layer, i) => {
+      if (cam.solo < 0 ? layer.visible : cam.solo === i) {
+        stack.push({ layer, z: cam.solo >= 0 ? 0 : base + (stack.length + 1) * spacing });
+      }
+      base += layer.thickness;
+    });
+    const depth = cam.solo < 0 ? thickness : 0;
+    const topZ = cam.solo >= 0 ? 1.05 : base + stack.length * spacing;
+    const fc = Math.cos(cam.fitAngle), fs = Math.sin(cam.fitAngle);
+    const ft = Math.cos(cam.fitTilt), fu = Math.sin(cam.fitTilt);
+    const boxW = Math.abs(fc) * width + Math.abs(fs) * height;
+    const boxH = (Math.abs(fs) * width + Math.abs(fc) * height) * ft + (depth + topZ) * fu;
+    const fit = Math.min(w * 0.90 / boxW, h * 0.86 / boxH);
+    const scale = cam.zoom * Math.max(0.01, Math.min(fit, w * 0.84 / width));
+    const cssScale = scale / refDpr;
+    const ox = w / 2 + cam.panX * panScale;
+    const oy = h / 2 + cam.panY * panScale + (topZ - depth) * u * scale / 2;
+    const x0 = ox - scale * (c * width - s * height) / 2;
+    const y0 = oy - scale * t * (s * width + c * height) / 2;
+
+    const sceneCanvas = document.createElement('canvas');
+    sceneCanvas.width = w;
+    sceneCanvas.height = h;
+    const sceneCtx = sceneCanvas.getContext('2d');
+    if (cam.solo < 0) {
+      const drop = depth * u * scale;
+      const top = corners.map(([x, y]) => [
+        x0 + scale * (c * x - s * y),
+        y0 + scale * t * (s * x + c * y),
+      ]);
+      const prevTilt = wallTiltOverride;
+      wallTiltOverride = cam.tilt;
+      try {
+        drawWalls(top, drop, cssScale, refDpr, sceneCtx, true);
+      } finally {
+        wallTiltOverride = prevTilt;
+      }
+    }
+
+    const reflectCam = { angle: cam.angle, tilt: cam.tilt, highQuality: true };
+    const reflectCap = (sc, str, tctx) => reflectLight(sc, str, tctx, reflectCam);
+    const defaultStack = cam.solo < 0 && gold.selectedIndex === 0 && layout.layers.every(l => l.visible === (l.role !== 'via'));
+    const view = {
+      w, h, x: x0, y: y0, scale, cssScale, width, height,
+      occlusion: spacing ? 1 : 0, c, s, t, u, stack, gap: spacing,
+      solo: cam.solo, zoom: cam.zoom, defaultStack,
+      lightX, lightY, lite: mode.checked, zooming: false, exporting: true,
+    };
+    const paintBase = target => {
+      const surface = detail.complete && detail.naturalWidth ? detail : preview;
+      target.drawImage(surface, 0, 0, width, height);
+    };
+    if (cam.solo >= 0 || amount > 0) {
+      layout.draw(sceneCtx, view, null, reflectCap);
+    }
+    if (cam.solo < 0 && amount < 1) {
+      layout.draw(sceneCtx, view, () => paintBase(sceneCtx), reflectCap);
+      sceneCtx.save();
+      sceneCtx.setTransform(scale * c, scale * s * t, -scale * s, scale * c * t, view.x, view.y - base * u * scale);
+      reflectCap(cssScale, 1, sceneCtx);
+      sceneCtx.restore();
+    }
+
+    const outCanvas = document.createElement('canvas');
+    outCanvas.width = w;
+    outCanvas.height = h;
+    const outCtx = outCanvas.getContext('2d');
+    const dark = document.documentElement.classList.contains('dark');
+    if (includeBg) drawBackground(outCtx, w, h, dark);
+    outCtx.save();
+    const level = brightness ? brightness.value + '%' : '85%';
+    if ('filter' in outCtx) outCtx.filter = 'brightness(' + level + ')';
+    outCtx.drawImage(sceneCanvas, 0, 0);
+    outCtx.restore();
+    if (includeLabel) drawCaptureOverlay(outCtx, w, h, dark, viewKind, scale);
+
+    sceneCanvas.width = sceneCanvas.height = 0;
+    const blob = await new Promise((resolve, reject) => {
+      outCanvas.toBlob(b => b ? resolve(b) : reject(Error('Unable to encode 4K PNG image.')), 'image/png');
+    });
+    outCanvas.width = outCanvas.height = 0;
+    const url = URL.createObjectURL(blob);
+    captureUrls.push(url);
+    const titleText = sanitizeFilename(document.title.replace(/\|\s*3D GDS$/i, ''));
+    const filename = titleText + '-' + viewKind + '-4k.png';
+    return { viewKind, filename, url, size: blob.size, width: w, height: h };
+  }
+  function triggerDownload(url, filename) {
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.append(a);
+    a.click();
+    a.remove();
+  }
+  captureRun.onclick = async () => {
+    if (captureBusy) return;
+    captureBusy = true;
+    captureRun.disabled = true;
+    captureStatus.hidden = false;
+    captureResults.hidden = true;
+    captureResults.replaceChildren();
+    revokeCaptureUrls();
+    const includeBg = captureBg.checked;
+    const includeLabel = captureLabel.checked;
+    const kinds = captureMode === 'both' ? ['assembled', 'exploded'] : [captureMode];
+    try {
+      const items = [];
+      for (const kind of kinds) {
+        captureStatus.textContent = 'Rendering 4K ' + kind + ' view…';
+        await new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)));
+        const item = await renderCapturePng(kind, { includeBg, includeLabel });
+        items.push(item);
+        const card = document.createElement('div');
+        card.className = 'die-capture-card';
+        const thumb = document.createElement('img');
+        thumb.src = item.url;
+        thumb.alt = kind + ' 4K preview';
+        const meta = document.createElement('div');
+        meta.className = 'die-capture-meta';
+        const name = document.createElement('strong');
+        name.textContent = kind === 'exploded' ? 'Exploded 4K' : 'Assembled 4K';
+        const info = document.createElement('span');
+        info.textContent = item.width + ' × ' + item.height + ' · ' + formatFileSize(item.size);
+        const link = document.createElement('a');
+        link.href = item.url;
+        link.download = item.filename;
+        link.textContent = 'Save PNG';
+        meta.append(name, info, link);
+        card.append(thumb, meta);
+        captureResults.append(card);
+        captureResults.hidden = false;
+        triggerDownload(item.url, item.filename);
+        if (kinds.length > 1 && kind === 'assembled') {
+          await new Promise(resolve => setTimeout(resolve, 250));
+        }
+      }
+      captureStatus.textContent = items.length === 2 ? 'Saved assembled & exploded 4K PNGs.' : 'Saved 4K PNG.';
+      requestDraw();
+    } catch (error) {
+      console.warn(error);
+      captureStatus.textContent = error?.message || 'Unable to capture 4K screenshot.';
+      requestDraw();
+    } finally {
+      captureBusy = false;
+      captureRun.disabled = false;
+    }
+  };
+
   function start() {
     prepareDetail();
     preview.hidden = true;
-    die.querySelectorAll(':scope > [hidden]:not(img)').forEach(el => el.hidden = false);
+    die.querySelectorAll(':scope > [hidden]:not(img):not(#die-capture)').forEach(el => el.hidden = false);
     updateSpacing();
     updateControls();
     placeViewer();

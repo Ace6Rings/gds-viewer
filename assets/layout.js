@@ -554,7 +554,7 @@ function createLayoutRenderer(redraw) {
   function minPxFor(op) {
     return op < 1 ? 0.22 + Math.pow(1 - op, 1.35) * 1.9 : 0.22;
   }
-  function fullGeometry(v,layer,z,detail) {
+  function fullGeometry(v,layer,z,detail,reliefVal=relief) {
     if (!layer.full) return;
     const view=boundsAt(v,layer,z);
     const {rects,bins,grid,tiered}=layer.full;
@@ -576,11 +576,11 @@ function createLayoutRenderer(redraw) {
         }
       } else if (rects) {
         if (tiered) {
-          if (bin.me > bin.ms) detail.push({layer,z,bin,data:rects.subarray(bin.ms,bin.me),opacity:fullOp,relief});
-          if (drawMid && bin.ce > bin.cs) detail.push({layer,z,bin,data:rects.subarray(bin.cs,bin.ce),opacity:midOp,relief});
-          if (drawFine && bin.fe > bin.fs) detail.push({layer,z,bin,data:rects.subarray(bin.fs,bin.fe),opacity:fineOp,relief});
+          if (bin.me > bin.ms) detail.push({layer,z,bin,data:rects.subarray(bin.ms,bin.me),opacity:fullOp,relief:reliefVal});
+          if (drawMid && bin.ce > bin.cs) detail.push({layer,z,bin,data:rects.subarray(bin.cs,bin.ce),opacity:midOp,relief:reliefVal});
+          if (drawFine && bin.fe > bin.fs) detail.push({layer,z,bin,data:rects.subarray(bin.fs,bin.fe),opacity:fineOp,relief:reliefVal});
         } else if (bin.end > bin.start) {
-          detail.push({layer,z,bin,data:rects.subarray(bin.start,bin.end),opacity:fullOp,relief});
+          detail.push({layer,z,bin,data:rects.subarray(bin.start,bin.end),opacity:fullOp,relief:reliefVal});
         }
       }
     }
@@ -608,13 +608,13 @@ function createLayoutRenderer(redraw) {
           if (drawMid) pushCoalesced(midRanges, bin.cs, bin.ce);
           if (drawFine) pushCoalesced(fineRanges, bin.fs, bin.fe);
         }
-        if (macroRanges.length) detail.push({layer,z,data:rects,fullRanges:macroRanges,opacity:fullOp,relief});
-        if (midRanges.length) detail.push({layer,z,data:rects,fullRanges:midRanges,opacity:midOp,relief});
-        if (fineRanges.length) detail.push({layer,z,data:rects,fullRanges:fineRanges,opacity:fineOp,relief});
+        if (macroRanges.length) detail.push({layer,z,data:rects,fullRanges:macroRanges,opacity:fullOp,relief:reliefVal});
+        if (midRanges.length) detail.push({layer,z,data:rects,fullRanges:midRanges,opacity:midOp,relief:reliefVal});
+        if (fineRanges.length) detail.push({layer,z,data:rects,fullRanges:fineRanges,opacity:fineOp,relief:reliefVal});
       } else if (fullOp >= 1) {
         const ranges = [];
         for (let i = 0; i < hitBins.length; i++) pushCoalesced(ranges, hitBins[i].start, hitBins[i].end);
-        detail.push({layer,z,data:rects,fullRanges:ranges,opacity:1,relief});
+        detail.push({layer,z,data:rects,fullRanges:ranges,opacity:1,relief:reliefVal});
       } else {
         const coarseRanges = [], fineRanges = [];
         for (let i = 0; i < hitBins.length; i++) {
@@ -623,8 +623,8 @@ function createLayoutRenderer(redraw) {
           pushCoalesced(coarseRanges, bin.start, mid);
           if (drawFine) pushCoalesced(fineRanges, mid, bin.end);
         }
-        if (coarseRanges.length) detail.push({layer,z,data:rects,fullRanges:coarseRanges,opacity:fullOp,relief});
-        if (fineRanges.length) detail.push({layer,z,data:rects,fullRanges:fineRanges,opacity:fineOp,relief});
+        if (coarseRanges.length) detail.push({layer,z,data:rects,fullRanges:coarseRanges,opacity:fullOp,relief:reliefVal});
+        if (fineRanges.length) detail.push({layer,z,data:rects,fullRanges:fineRanges,opacity:fineOp,relief:reliefVal});
       }
     }
     if (visible) v.paths.set(layer.index,visible);
@@ -680,76 +680,95 @@ function createLayoutRenderer(redraw) {
   }
 
   function geometry(v) {
-    epoch++;
+    const exporting = !!v.exporting;
+    if (!exporting) epoch++;
     const now = performance.now();
     const elapsed = Math.max(1,now-lastFrame);
-    lastFrame = now;
+    if (!exporting) lastFrame = now;
     const density = Math.max(v.zoom*.25, v.cssScale*Math.sqrt(Math.max(.5,v.t)));
     // Continuous sliding-scale progression from macro overview to crisp 3D relief.
     const target = v.lite ? smoothstep(2.0,6.8,density) : smoothstep(1.2,4.8,density);
     const lift = smoothstep(1.6,9.5,density);
-    const step = reducedMotion.matches ? 1 : 1-Math.exp(-Math.min(32,elapsed)/95);
-    blend += (target-blend)*step;
-    relief += (lift-relief)*step;
-    if (Math.abs(target-blend) < .003) blend = target;
-    else redraw();
-    if (Math.abs(lift-relief) < .003) relief = lift;
-    else redraw();
+    let activeBlend = blend;
+    let activeRelief = relief;
+    if (exporting) {
+      activeBlend = target;
+      activeRelief = lift;
+    } else {
+      const step = reducedMotion.matches ? 1 : 1-Math.exp(-Math.min(32,elapsed)/95);
+      blend += (target-blend)*step;
+      relief += (lift-relief)*step;
+      if (Math.abs(target-blend) < .003) blend = target;
+      else redraw();
+      if (Math.abs(lift-relief) < .003) relief = lift;
+      else redraw();
+      activeBlend = blend;
+      activeRelief = relief;
+    }
 
     if (gdsModel.local && !v.lite && !fullFallback) {
       v.masks=null;
       v.paths=new Map();
       v.viewportReady=fullReady;
-      // Wide sliding-scale crossfade across the entire die instead of a cliff.
-      const fullTarget = fullReady ? smoothstep(1.2,4.8,density) : 0;
-      const fullStep = reducedMotion.matches ? 1 : 1-Math.exp(-Math.min(32,elapsed)/95);
-      fullOpacity += (fullTarget - fullOpacity) * fullStep;
-      if (Math.abs(fullTarget - fullOpacity) < .002) fullOpacity = fullTarget;
-      else redraw();
-      v.fullOpacity = fullOpacity;
+      if (exporting) {
+        v.fullOpacity = fullReady ? 1 : 0;
+      } else {
+        // Wide sliding-scale crossfade across the entire die instead of a cliff.
+        const fullTarget = fullReady ? smoothstep(1.2,4.8,density) : 0;
+        const fullStep = reducedMotion.matches ? 1 : 1-Math.exp(-Math.min(32,elapsed)/95);
+        fullOpacity += (fullTarget - fullOpacity) * fullStep;
+        if (Math.abs(fullTarget - fullOpacity) < .002) fullOpacity = fullTarget;
+        else redraw();
+        v.fullOpacity = fullOpacity;
+      }
       v.maskOpacity = 0;
     } else {
-      fullOpacity = 0;
-      requestViewport(v);
-      const maskTarget = v.masks ? smoothstep(1.05,4.2,density) : 0;
-      const maskStep = reducedMotion.matches ? 1 : 1-Math.exp(-Math.min(32,elapsed)/110);
-      snapshotOpacity += (maskTarget - snapshotOpacity) * maskStep;
-      if (Math.abs(maskTarget - snapshotOpacity) < .003) snapshotOpacity = maskTarget;
-      else redraw();
-      v.maskOpacity = v.masks ? snapshotOpacity : 0;
+      if (!exporting) {
+        fullOpacity = 0;
+        requestViewport(v);
+        const maskTarget = v.masks ? smoothstep(1.05,4.2,density) : 0;
+        const maskStep = reducedMotion.matches ? 1 : 1-Math.exp(-Math.min(32,elapsed)/110);
+        snapshotOpacity += (maskTarget - snapshotOpacity) * maskStep;
+        if (Math.abs(maskTarget - snapshotOpacity) < .003) snapshotOpacity = maskTarget;
+        else redraw();
+        v.maskOpacity = v.masks ? snapshotOpacity : 0;
+      } else {
+        v.fullOpacity = 0;
+        v.maskOpacity = v.masks ? 1 : 0;
+      }
     }
     // Warm up the WebGL2 framebuffer & shader PSO right before the sliding scale begins.
-    if (gpu && density > 1.15 && !v.fullOpacity) gpu.warmup(v.w, v.h);
+    if (!exporting && gpu && density > 1.15 && !v.fullOpacity) gpu.warmup(v.w, v.h);
     // Avoid an abrupt cutoff when returning to the overview.
-    const localOpacity = blend * smoothstep(1.15,5.8,density);
+    const localOpacity = activeBlend * smoothstep(1.15,5.8,density);
     const batches = [], detail = [];
     const missing = new Map();
     let complete = true;
     for (const {layer,z} of v.stack) {
       if (gdsModel.local) {
         if (!v.lite && !fullFallback) {
-          if (v.fullOpacity) fullGeometry(v,layer,z,detail);
+          if (v.fullOpacity) fullGeometry(v,layer,z,detail,activeRelief);
           continue;
         }
         const region=v.masks?.get(layer.index);
         if (!localOpacity) continue;
         if (region?.mesh?.length)
-          detail.push({layer,z,data:region.mesh,region,opacity:localOpacity,relief});
+          detail.push({layer,z,data:region.mesh,region,opacity:localOpacity,relief:activeRelief});
         if (v.partial || !region?.mesh?.length) {
           const box = boundsAt(v,layer,z);
           if (gpu) {
             const residentBins = visibleResidentBins(layer, box);
-            if (residentBins) detail.push({layer,z,data:layer.resident,residentBins,opacity:localOpacity,relief});
+            if (residentBins) detail.push({layer,z,data:layer.resident,residentBins,opacity:localOpacity,relief:activeRelief});
           } else {
             const rects=residentRects(layer,box);
-            if (rects?.length) detail.push({layer,z,data:rects,opacity:localOpacity,relief});
+            if (rects?.length) detail.push({layer,z,data:rects,opacity:localOpacity,relief:activeRelief});
           }
         }
         continue;
       }
       // Large features stay solid, including all of the gold top metal.
-      if (layer.mesh.length && (layer.role==='top' || blend))
-        batches.push({layer,z,data:layer.mesh,mesh:true,capLength:layer.capLength,opacity:layer.role==='top'?1:blend,relief:layer.role==='top'?1:relief});
+      if (layer.mesh.length && (layer.role==='top' || activeBlend))
+        batches.push({layer,z,data:layer.mesh,mesh:true,capLength:layer.capLength,opacity:layer.role==='top'?1:activeBlend,relief:layer.role==='top'?1:activeRelief});
       if (layer.overview.length) batches.push({layer,z,data:layer.overview,opacity:1});
       if ((layer.role === 'top' && !layer.tiled) || !window.DecompressionStream ||
           density < (v.lite ? 3.5 : 1.2)) continue;
@@ -768,28 +787,30 @@ function createLayoutRenderer(redraw) {
             complete = false;
             continue;
           }
-          tile.used = epoch;
+          if (!exporting) tile.used = epoch;
           if (!tile.data) {
             if (!tile.failed) complete = false;
             continue;
           }
-          if (!blend || !complete) continue;
+          if (!activeBlend || !complete) continue;
           const {rects,mesh,capLength,clip} = tile.data[layer.index];
-          const batch={layer,z,opacity:blend,relief};
+          const batch={layer,z,opacity:activeBlend,relief:activeRelief};
           if(rects.length) detail.push({...batch,data:rects});
           if(mesh) detail.push({...batch,data:mesh,mesh:true,clip,capLength});
         }
       }
     }
-    queue = [...missing.keys()].sort((a,b)=>missing.get(b)-missing.get(a));
-    pump();
+    if (!exporting) {
+      queue = [...missing.keys()].sort((a,b)=>missing.get(b)-missing.get(a));
+      pump();
+    }
     // Publish all visible prisms together, including in the software renderer.
     v.meshReady = complete && detail.length > 0;
     if (v.meshReady) {
       for (const batch of detail) batches.push(batch);
       batches.sort((a,b)=>a.layer.index-b.layer.index);
     }
-    if(cacheBytes>maxBytes) {
+    if(!exporting && cacheBytes>maxBytes) {
       for(const [index,tile] of tiles) {
         if(cacheBytes<=maxBytes) break;
         if(!tile.data || tile.used===epoch) continue;
@@ -929,11 +950,7 @@ function createLayoutRenderer(redraw) {
     ctx.globalAlpha = 1;
   }
 
-  // The upper film carries the broad iridescent reflection. Lower films
-  // pick up a little of the color of their own routing.
-  function film(ctx, v, layer, z) {
-    ctx.save();
-    transform(ctx,v,z);
+  function paintFilmBase(ctx, v, layer) {
     const warm = layer.role === 'poly' || layer.role === 'contact' || layer.role === 'via';
     const base = ctx.createLinearGradient(0,0,v.width,v.height*.4);
     if (finish.face) {
@@ -951,6 +968,14 @@ function createLayoutRenderer(redraw) {
       ctx.fillStyle = layer.ink + (finish.inkBase ? '13' : '23');
       ctx.fillRect(0,0,v.width,v.height);
     }
+  }
+
+  // The upper film carries the broad iridescent reflection. Lower films
+  // pick up a little of the color of their own routing.
+  function film(ctx, v, layer, z) {
+    ctx.save();
+    transform(ctx,v,z);
+    paintFilmBase(ctx, v, layer);
     coating(ctx,v,layer,true,z);
     ctx.restore();
   }
@@ -1115,6 +1140,30 @@ function createLayoutRenderer(redraw) {
     // Skip layers whose projected quad falls completely outside the viewport.
     const box = boundsAt(v, layer, z);
     if (box.right <= 0 || box.bottom <= 0 || box.left >= v.width || box.top >= v.height) return;
+    const f = (!v.lite && layer.full) ? (v.fullOpacity || 0) : 0;
+    const sparse = layer.role === 'contact' || layer.role === 'via';
+    const polished = gdsModel.local && layer.gold && !finish.metals;
+    const pathAlpha = polished ? .99 : (sparse ? .96 : .85);
+    // High-resolution export bypasses the 256px offscreen cache so gradients,
+    // reflections, and vector paths render crisply at native 4K resolution.
+    if (v.exporting) {
+      ctx.save();
+      transform(ctx, v, z);
+      paintFilmBase(ctx, v, layer);
+      reflect(v.cssScale, .52, ctx);
+      if (f >= 1) {
+        const bins = v.paths?.get(layer.index);
+        if (bins?.length) {
+          ctx.globalAlpha = pathAlpha;
+          drawPaths(ctx, bins, layer);
+        }
+      } else {
+        coating(ctx, v, layer, true, z);
+      }
+      ctx.globalAlpha = 1;
+      ctx.restore();
+      return;
+    }
     // Only bypass the film cache when an actively updated high-res viewport
     // patch mask must be drawn directly over this layer.
     const region = v.masks?.get(layer.index);
@@ -1122,7 +1171,7 @@ function createLayoutRenderer(redraw) {
       film(ctx, v, layer, z);
       ctx.save();
       transform(ctx, v, z);
-      reflect(v.cssScale, .52);
+      reflect(v.cssScale, .52, ctx);
       ctx.restore();
       return;
     }
@@ -1137,10 +1186,6 @@ function createLayoutRenderer(redraw) {
     const bareFilm = layer.bareFilmStamp === fullStamp && layer.bareFilmCache
       ? layer.bareFilmCache
       : renderFilmToCache(v, layer, reflect, 1, baseStamp, refBucket);
-    const f = (!v.lite && layer.full) ? (v.fullOpacity || 0) : 0;
-    const sparse = layer.role === 'contact' || layer.role === 'via';
-    const polished = gdsModel.local && layer.gold && !finish.metals;
-    const pathAlpha = polished ? .99 : (sparse ? .96 : .85);
 
     ctx.save();
     transform(ctx, v, z);

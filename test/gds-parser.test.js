@@ -1266,3 +1266,40 @@ test('GDS-033 / GDS-036: prepareIndices emits structured prepProgress, enforces 
   assert.ok(fallbackProgress);
   assert.equal(fallbackProgress.quality, 'fallback');
 });
+
+test('4K screenshot feature supports assembled, exploded, and combined export without mutating viewer state', () => {
+  const indexHtml = fs.readFileSync(path.join(rootDir, 'assets', 'index.html'), 'utf8');
+  const dieJs = fs.readFileSync(path.join(rootDir, 'assets', 'die.js'), 'utf8');
+  const dieCss = fs.readFileSync(path.join(rootDir, 'assets', 'die.css'), 'utf8');
+  const layoutJs = fs.readFileSync(path.join(rootDir, 'assets', 'layout.js'), 'utf8');
+
+  // Toolbar button and popover controls
+  assert.match(indexHtml, /data-action="screenshot"/);
+  assert.match(indexHtml, /id="die-capture"/);
+  assert.match(indexHtml, /value="assembled"/);
+  assert.match(indexHtml, /value="exploded"/);
+  assert.match(indexHtml, /value="both"/);
+  assert.match(indexHtml, /name="capture-bg"/);
+  assert.match(indexHtml, /name="capture-label"/);
+
+  // Exact 4K dimensions, auto-unhide guard, theme/brightness parity, and cleanup
+  assert.match(dieJs, /const CAPTURE_W = 3840;/);
+  assert.match(dieJs, /const CAPTURE_H = 2160;/);
+  assert.match(dieJs, /:not\(#die-capture\)/);
+  assert.match(dieJs, /const reflectCam = \{ angle: cam\.angle, tilt: cam\.tilt, highQuality: true \};/);
+  assert.match(dieJs, /exporting: true/);
+  assert.match(dieJs, /outCtx\.filter = 'brightness\('/);
+  assert.match(dieJs, /URL\.revokeObjectURL\(url\)/);
+  assert.match(dieJs, /sceneCanvas\.width = sceneCanvas\.height = 0;/);
+  assert.match(dieJs, /captureMode === 'both' \? \['assembled', 'exploded'\] : \[captureMode\]/);
+
+  // layout.js export path avoids mutating interactive state and bypasses 256px bareFilmCache
+  assert.match(layoutJs, /const exporting = !!v\.exporting;/);
+  assert.match(layoutJs, /if \(!exporting\) \{\s*queue = \[\.\.\.missing\.keys\(\)\]/);
+  assert.match(layoutJs, /if \(v\.exporting\) \{\s*ctx\.save\(\);\s*transform\(ctx, v, z\);\s*paintFilmBase\(ctx, v, layer\);/);
+
+  // Settings bar cleared to avoid overlapping new toolbar button
+  assert.match(dieCss, /\.die-settings\s*\{[^}]*right:\s*268px;/);
+  assert.match(dieCss, /#die-capture\s*\{/);
+});
+

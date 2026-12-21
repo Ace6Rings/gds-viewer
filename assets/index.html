@@ -46,10 +46,37 @@
               <button type="button" data-action="reset" aria-label="Reset view" title="Reset view">
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10a8 8 0 1 1 1 7M4 4v6h6"/></svg>
               </button>
+              <button type="button" data-action="screenshot" aria-label="4K Screenshot" aria-expanded="false" aria-controls="die-capture" title="Take 4K screenshot">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h3l2-3h6l2 3h3a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2Z"/><circle cx="12" cy="14" r="3.5"/></svg>
+              </button>
               <button type="button" data-action="expand" aria-label="Expand viewer" title="Expand viewer">
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6"/></svg>
               </button>
             </div>
+            <section id="die-capture" aria-label="Export 4K screenshot" hidden>
+              <div class="die-options-heading">4K Screenshot
+                <button type="button" data-action="capture-close" aria-label="Close screenshot options">×</button>
+              </div>
+              <fieldset class="die-capture-views">
+                <legend>View <span>3840 × 2160 PNG</span></legend>
+                <div>
+                  <button type="button" value="assembled" aria-pressed="false">Assembled</button>
+                  <button type="button" value="exploded" aria-pressed="false">Exploded</button>
+                  <button type="button" value="both" aria-pressed="true">Both</button>
+                </div>
+              </fieldset>
+              <label class="die-capture-option">
+                <input type="checkbox" name="capture-bg" checked />
+                <span>Include background</span>
+              </label>
+              <label class="die-capture-option">
+                <input type="checkbox" name="capture-label" />
+                <span>Include title &amp; scale bar</span>
+              </label>
+              <button type="button" class="die-capture-go" data-action="capture-run">Capture both 4K PNGs</button>
+              <p class="die-capture-status" aria-live="polite" hidden></p>
+              <div class="die-capture-results" hidden></div>
+            </section>
             <button class="die-picker" type="button" aria-expanded="false" aria-controls="layer-list" hidden>Layers</button>
             <nav class="die-layers" id="layer-list" aria-label="Layer visibility and isolation" hidden></nav>
             <div class="die-custom" hidden>
