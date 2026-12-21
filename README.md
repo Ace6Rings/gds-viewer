@@ -38,7 +38,7 @@ This repository ships the **browser-only** Express/WebAssembly edition (`server.
 - **Supported formats**: Uncompressed GDSII (`.gds`, `.gdsii`, `.gds2`, `.str`, `.strm`, `.stream`) and gzipped GDSII (`.gz`).
 - **Signed `PATH` widths**: Negative GDSII `WIDTH` values are preserved as absolute widths invariant under reference magnification (`MAG`).
 - **Transformation & path warnings**: `STRANS` absolute magnification (bit 13), absolute angle (bit 14), and custom path extensions (`PATHTYPE 4`) are explicitly detected and surfaced as UI warnings instead of being silently ignored.
-- **Parser safety limits**: Decompressed input is capped at 512 MiB, record count at 20M, hierarchy depth at 128, and per-`AREF` instance count at 1M. Record lengths, database units, duplicate cell names, array dimensions, and minimum vertex counts are validated during decoding.
+- **Parser safety limits**: Decompressed input is capped at 1.5 GiB (`maxWasmBytes`: 2 GiB), record count at 150M, elements per cell at 50M, hierarchy depth at 128, per-`AREF` instance count at 1M, traversal visits at 10M, and render shapes at 25M. Record lengths, database units, duplicate cell names, array dimensions, and minimum vertex counts are validated during decoding.
 - **Deterministic previews**: Reservoir sampling for the resident overview geometry uses a seeded PRNG derived from cell/layer identity and layout bounds.
 - **Adaptive GPU memory budgets**: Full-detail WebGL2 layer buffers are capped conservatively using `navigator.deviceMemory`:
   - Devices reporting `<= 4 GiB` (or unknown): **128 MiB** per layer / **256 MiB** combined budget.
@@ -74,6 +74,6 @@ This repository ships the **browser-only** Express/WebAssembly edition (`server.
 - **Exact DAG depth checking (`GDS-020`)**: `measure()` memoizes maximum descendant subtree depth so shared-cell DAGs enforce the hierarchy depth limit identically regardless of traversal order.
 - **PATH joins & strict `PATHTYPE` handling (`GDS-021`, `GDS-023`)**: Multi-segment butt/square paths render with explicit `lineJoin = 'miter'` and `miterLimit = 2` (round paths use `lineJoin = 'round'`), with matching `maxAbsPadFactor` bounding-box propagation. `PATHTYPE` is validated against `{0, 1, 2}` instead of bitmask aliasing; `PATHTYPE 4` and any other unsupported values emit explicit warnings and fall back to butt caps.
 - **Collision-free spatial bin keys (`GDS-024`)**: Both parser bins and `GeometryIndex` buckets use tuple string keys (`bx,by`) rather than numeric packing so extreme or negative coordinates never collide.
-- **Separate WASM allocation ceiling (`GDS-025`)**: `growMemory()` enforces `LIMITS.maxWasmBytes` (`640 MiB` default) independently of `maxDecompressedBytes` so exponential growth can never overshoot the configured ceiling.
+- **Separate WASM allocation ceiling (`GDS-025`)**: `growMemory()` enforces `LIMITS.maxWasmBytes` (`2 GiB` default) independently of `maxDecompressedBytes` so exponential growth can never overshoot the configured ceiling.
 - **Centralized GPU buffer accounting**: `assets/prisms.js` tracks full-layer, LRU bin, resident preview, region mesh, transient streaming (`STREAM_DRAW`), and static index/plane buffers under a unified budget with eviction, OOM checks, and `webglcontextlost` cleanup.
 

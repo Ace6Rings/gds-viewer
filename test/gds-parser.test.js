@@ -1064,5 +1064,33 @@ test('GDS-025: enforces separate WASM memory allocation ceiling independently of
   assert.ok(buf.length > 0);
 });
 
+test('large 400 MB+ GDSII limits and clear maxRecords / OOM diagnostics', async () => {
+  const { context } = createWorkerHarness();
+  const limits = vm.runInContext('LIMITS', context);
+  assert.ok(limits.maxDecompressedBytes >= 1536 * 1024 * 1024);
+  assert.ok(limits.maxWasmBytes >= 2048 * 1024 * 1024);
+  assert.ok(limits.maxRecords >= 150000000);
+  assert.ok(limits.maxElementsPerCell >= 50000000);
+  assert.ok(limits.maxTraversalVisits >= 10000000);
+  assert.ok(limits.maxRenderShapes >= 25000000);
+
+  const buf = makeLib(makeCell('TOP', makeRect(1, 0, 0, 0, 10, 10)));
+  await assert.rejects(
+    () => vm.runInContext('parse', context)(makeFile(buf), { maxRecords: 5 }),
+    /maximum record count \(5\)/i
+  );
+
+  // Verify growMemory wraps WebAssembly.Memory.grow RangeError with a readable browser-memory message.
+  const failingMemory = {
+    buffer: new ArrayBuffer(65536),
+    grow() { throw new RangeError('Out of memory'); },
+  };
+  assert.throws(
+    () => vm.runInContext('growMemory', context)(failingMemory, 10 * 1024 * 1024),
+    /Not enough browser memory/i
+  );
+});
+
+
 
 

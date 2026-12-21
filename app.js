@@ -311,7 +311,7 @@ async function buildLocal(file, options, v) {
     worker.onmessage = ({ data: job }) => {
       if (v !== version) return;
       if (job.error) return fail(job.error);
-      if (job.message) return notice(job.message, true);
+      if (job.message) return notice(job.message, true, job.percent ?? null);
       building = null;
       notice(job.warnings?.length ? job.warnings.join(' · ') : '');
       job.name = file.name;

@@ -1,15 +1,15 @@
 // Keep one copy of the coordinates, indexed by cell and layer/datatype.
 const cells = new Map(), referenced = new Set(), warnings = new Set();
 const LIMITS = {
-  maxDecompressedBytes: 512 * 1024 * 1024,
-  maxWasmBytes: 640 * 1024 * 1024,
-  maxRecords: 20000000,
+  maxDecompressedBytes: 1536 * 1024 * 1024, // 1.5 GiB
+  maxWasmBytes: 2048 * 1024 * 1024,         // 2 GiB
+  maxRecords: 150000000,
   maxHierarchyDepth: 128,
   maxArrayInstances: 1000000,
-  maxElementsPerCell: 20000000,
-  maxTraversalVisits: 2000000,
-  maxRenderShapes: 10000000,
-  maxExpandedWarning: 10000000,
+  maxElementsPerCell: 50000000,
+  maxTraversalVisits: 10000000,
+  maxRenderShapes: 25000000,
+  maxExpandedWarning: 25000000,
 };
 const SUPPORTED_PATHTYPES = new Set([0, 1, 2]);
 const PATH_MITER_LIMIT = 2;
@@ -144,7 +144,11 @@ function growMemory(memory, neededBytes, maxBytes = LIMITS.maxWasmBytes) {
   try {
     memory.grow(targetPages);
   } catch {
-    memory.grow(Math.min(headroom, Math.max(minPages, 64)));
+    try {
+      memory.grow(Math.min(headroom, Math.max(minPages, 64)));
+    } catch {
+      throw Error('Not enough browser memory to allocate ' + Math.ceil(neededBytes / 1048576) + ' MiB for this GDSII file.');
+    }
   }
 }
 function pushShape(bin, start, end, width, cap) {
@@ -206,7 +210,7 @@ function refWorldBox(ref, childBox) {
     ref.y + Math.max(bl, br, bl2, br2) + Math.max(0, sdy) + Math.max(0, sey),
   ];
 }
-async function parse(file, customLimits) {
+async function parse(file, customLimits, onProgress) {
   cells.clear();
   referenced.clear();
   warnings.clear();
@@ -226,6 +230,7 @@ async function parse(file, customLimits) {
   }
   const stream=gzip ? file.stream().pipeThrough(new DecompressionStream('gzip')) : file.stream();
   let length=0;
+  let nextReadReport = 32 * 1024 * 1024;
   let bytes=new Uint8Array(memory.buffer);
   for await(const chunk of stream) {
     if (length + chunk.length > lim.maxDecompressedBytes) {
@@ -237,6 +242,11 @@ async function parse(file, customLimits) {
     }
     bytes.set(chunk, length);
     length+=chunk.length;
+    if (onProgress && length >= nextReadReport) {
+      const pct = !gzip && file.size > 0 ? Math.min(45, Math.round((length / file.size) * 45)) : null;
+      onProgress('Reading GDSII locally · ' + Math.round(length / 1048576) + ' MiB…', pct);
+      nextReadReport = length + 32 * 1024 * 1024;
+    }
   }
   if (length < 4) throw Error('Choose a valid GDSII file.');
   data=new DataView(memory.buffer,0,length);
@@ -270,8 +280,15 @@ async function parse(file, customLimits) {
   function expectLen(n, expected, label) {
     if (n !== expected) throw Error('Invalid ' + label + ' record length.');
   }
+  const progressStride = 4000000;
   for(let p=0;p+4<=length;) {
-    if (++recordCount > lim.maxRecords) throw Error('GDSII file exceeds maximum record count.');
+    if (++recordCount > lim.maxRecords) {
+      throw Error('GDSII file exceeds maximum record count (' + lim.maxRecords.toLocaleString() + ').');
+    }
+    if (onProgress && recordCount % progressStride === 0) {
+      const pct = Math.min(99, 45 + Math.round((p / length) * 55));
+      onProgress('Parsing GDSII · ' + Math.round(recordCount / 1000000) + 'M records…', pct);
+    }
     const n=data.getUint16(p), type=data.getUint8(p+2), recDataType=data.getUint8(p+3), a=p+4;
     if(n<4 || n%2 || p+n>length || (!p && type!==0)) throw Error('Choose a valid GDSII file. OASIS is not supported in the browser viewer.');
     const expectedType = EXPECTED_DATA_TYPES.get(type);
@@ -893,8 +910,8 @@ function packResident(coords) {
   return { packed, bins };
 }
 async function build(file,options) {
-  postMessage({message:'Reading GDSII locally…'});
-  await parse(file);
+  postMessage({message:'Reading GDSII locally…', percent: 0});
+  await parse(file, undefined, (message, percent) => postMessage({ message, percent }));
   const roots=[...cells.keys()].filter(name=>!referenced.has(name));
   if(!roots.length || !(dbu>0)) throw Error('No valid GDSII top cell or units.');
   if(!options && roots.length>1) return postMessage({choose:true,roots});
@@ -1135,7 +1152,7 @@ function prepareFull(visibleIndices) {
 
 async function ensureParsed(file, meta) {
   if (root && model) return;
-  await parse(file);
+  await parse(file, undefined, (message, percent) => postMessage({ message, percent }));
   root = cells.get(meta.cell);
   if (!root) throw Error('Top cell not found in worker.');
   measure(root);
