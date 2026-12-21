@@ -3,7 +3,7 @@
   const themes = document.querySelectorAll('.theme-switch');
   function setTheme(dark) {
     document.documentElement.classList.toggle('dark', dark);
-    if (parent !== window) parent.postMessage({dark},location.origin);
+    if (parent !== window) parent.postMessage({dark},window.origin==='null'?'*':window.origin);
     for (const toggle of themes) {
       toggle.setAttribute('aria-pressed', dark);
       toggle.title = dark ? 'Switch to light mode' : 'Switch to dark mode';
@@ -42,7 +42,7 @@
   const layout = createLayoutRenderer(requestDraw);
   let refined = false;
   function quality(message) {
-    if(parent!==window) parent.postMessage({quality:message},location.origin);
+    if(parent!==window) parent.postMessage({quality:message},window.origin==='null'?'*':window.origin);
   }
   async function watchQuality() {
     let loaded=0;
@@ -264,7 +264,9 @@
     updateControls();
   };
 
+  let zoomGoal;
   function moveTo(to) {
+    zoomGoal = null;
     // Follow the short arc even after several rotations.
     const delta = angle - to.angle;
     const fitDelta = fitAngle - to.angle;
@@ -283,6 +285,19 @@
   }
 
   function animate() {
+    if (zoomGoal) {
+      const now=performance.now();
+      const t=1-Math.exp(-Math.min(50,now-zoomGoal.time)/62);
+      zoomGoal.time=now;
+      const delta=Math.log(zoomGoal.zoom/zoom);
+      const next=Math.abs(delta)<.001 ? zoomGoal.zoom : zoom*Math.exp(delta*t);
+      const ratio=(next-zoom)/(zoomGoal.zoom-zoom || 1);
+      panX+=(zoomGoal.x-panX)*ratio;
+      panY+=(zoomGoal.y-panY)*ratio;
+      zoom=next;
+      if (next===zoomGoal.zoom) zoomGoal=null;
+      else requestDraw();
+    }
     if (!transition) return;
     const {start,from,to} = transition;
     const t = reducedMotion.matches ? 1 : smooth((performance.now()-start)/800);
@@ -306,6 +321,7 @@
   }
 
   function reset(top = false) {
+    zoomGoal = null;
     transition = null;
     gap = exploded && solo < 0 ? 1 : 0;
     angle = top ? 0 : gap ? stackView.angle : assembledView.angle;
@@ -537,7 +553,7 @@
       occlusion:spacing ? 1 : 0, c,s,t,u,stack,gap:spacing,solo,zoom,defaultStack,
       lightX,lightY,lite:mode.checked };
     function paintBase(target) {
-      if (!detail.src && (refined || (!gdsModel.progressive && density > 1.1))) {
+      if (!gdsModel.local && !detail.src && (refined || (!gdsModel.progressive && density > 1.1))) {
         detail.onload = requestDraw;
         detail.src = (refined?'fine/':'')+(mode.checked ? 'lite.webp' : 'detail.webp');
       }
@@ -592,17 +608,23 @@
 
   function magnify(factor, x = 0, y = 0) {
     stopTransition();
-    const next = Math.max(0.5, Math.min(maxZoom, zoom * factor));
+    const goal = zoomGoal || {zoom,x:panX,y:panY,time:performance.now()-12};
+    const next = Math.max(0.5, Math.min(maxZoom, goal.zoom * factor));
     const {left, right} = margins();
     x -= (left - right) / 2;
     if (die.clientWidth <= 710) y -= 20;
-    panX = x + (panX - x) * next / zoom;
-    panY = y + (panY - y) * next / zoom;
-    zoom = next;
+    goal.x = x + (goal.x - x) * next / goal.zoom;
+    goal.y = y + (goal.y - y) * next / goal.zoom;
+    goal.zoom = next;
+    if (reducedMotion.matches || pointers.size>=2 || next===zoom) {
+      zoomGoal=null;
+      zoom=next; panX=goal.x; panY=goal.y;
+    } else zoomGoal=goal;
     requestDraw();
   }
 
   function drag(dx, dy, pan) {
+    zoomGoal=null;
     stopTransition();
     if (pan) {
       panX += dx;
@@ -695,7 +717,25 @@
     button('expand').focus({ preventScroll: true });
   };
 
+  async function prepareDetail() {
+    if (!gdsModel.local) return;
+    if (mode.checked) { quality(''); return; }
+    const progress=n=>{
+      if(!mode.checked) quality('Preparing full detail · '+n+'/'+layout.layers.length);
+    };
+    progress(0);
+    try {
+      await layout.prepare(progress);
+      quality('');
+    } catch(error) {
+      console.warn(error);
+      mode.checked=true;
+      quality('Full detail unavailable · Performance mode');
+      requestDraw();
+    }
+  }
   mode.onchange = () => {
+    prepareDetail();
     try { localStorage.setItem('gds-performance', mode.checked ? 'on' : 'off'); } catch {}
     layout.clear();
     detail.removeAttribute('src');
@@ -703,6 +743,7 @@
     requestDraw();
   };
   function start() {
+    prepareDetail();
     preview.hidden = true;
     die.querySelectorAll(':scope > [hidden]:not(img)').forEach(el => el.hidden = false);
     updateSpacing();

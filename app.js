@@ -1,3 +1,5 @@
+const local = !document.body.hasAttribute('data-desktop');
+let building, activeWorker;
 const $ = selector => document.querySelector(selector);
 const frame=$('iframe'), dialog=$('dialog'), statusBox=$('aside');
 let current, editing, rows, version=0, transfer, pending;
@@ -5,7 +7,7 @@ try {document.documentElement.classList.toggle('dark',localStorage.getItem('gds-
 function show(id,name,size) {
   $('#quality').textContent='';
   document.body.classList.remove('landing');
-  frame.src='/'+id+'/index.html';
+  if(!local) frame.src='/'+id+'/index.html';
   frame.hidden=true;
   $('#file').textContent=name;
   $('#file').title=name;
@@ -25,6 +27,8 @@ function stopJob(id) {
 }
 function cancel(){
   ++version;
+  building?.terminate();
+  building=null;
   transfer?.abort();
   stopJob(pending);
   pending=null;
@@ -40,7 +44,7 @@ function upload(file,v) {
     xhr.upload.onprogress=e=>{
       if(v===version && e.lengthComputable) notice('Reading file · '+Math.round(100*e.loaded/e.total)+'%',true,100*e.loaded/e.total);
     };
-    xhr.onload=()=>xhr.response?.id?resolve(xhr.response):reject(Error('Could not save this file. Check free disk space.'));
+    xhr.onload=()=>xhr.response?.id?resolve(xhr.response):reject(Error('Import failed. Check the local viewer server and temporary folder.'));
     xhr.onerror=()=>reject(Error('The local viewer stopped responding. Restart Start Viewer.cmd.'));
     xhr.onabort=()=>reject(Error('Cancelled'));
     xhr.send(file);
@@ -77,7 +81,7 @@ function enableDrop(doc) {
 }
 enableDrop(document);
 frame.onload=()=>{
-  if(!frame.getAttribute('src')) return;
+  if(!frame.getAttribute('src') && !frame.srcdoc) return;
   frame.hidden=false;
   enableDrop(frame.contentDocument);
 };
@@ -97,6 +101,7 @@ async function run(file,options) {
   $('aside b').textContent=file.name;
   if(!options && !file.size) return notice('This file is empty. Choose a GDSII or OASIS layout.');
   notice('Reading layout',true);
+  if(local) return buildLocal(options?file.sourceFile:file,options,v);
   try {
     const {id}=options?await json('/build',{method:'POST',headers:{'X-GDS':'local'},body:JSON.stringify(options)}):await upload(file,v);
     if(v!==version) return stopJob(id);
@@ -203,6 +208,71 @@ $('form').onsubmit=e=>{
   run(editing,options);
 };
 $('#demo').onclick=()=>{cancel();show('demo','AceputerV2',[1440.32,736.96])};
-if(location.protocol==='file:') notice('Double-click Start Viewer.cmd in this folder to open the viewer.');
-else json('/initial').then(({demo})=>$('#demo').hidden=!demo)
+if(location.protocol==='file:' && !window.offline) notice('Double-click Start Viewer.cmd in this folder to open the viewer.');
+else if(local) {
+  $('#input').accept='.gds,.gdsii,.gds2,.str,.strm,.stream,.gz';
+  $('#empty small').textContent='GDSII · GDS.GZ';
+} else json('/initial').then(({demo})=>$('#demo').hidden=!demo)
   .catch(()=>notice('Open Start Viewer.cmd to run the local viewer.'));
+
+async function buildLocal(file,options,v) {
+  function fail(message) {
+    if(v!==version) return;
+    building?.terminate();
+    building=null;
+    notice(message);
+  }
+  try {
+    if(location.protocol==='file:' && !window.offline) return fail('Open this site through a local HTTP server or Start Viewer.cmd.');
+    if(!window.OffscreenCanvas || !window.WebAssembly) return fail('Use a current browser with WebAssembly and OffscreenCanvas.');
+    const html=window.offline?.template ?? await (await fetch('assets/index.html')).text();
+    if(v!==version) return;
+    const worker=building=new Worker(window.offline?.worker || 'assets/local-worker.js');
+    worker.onerror=()=>fail('Browser renderer stopped. Check available memory and reload.');
+    worker.onmessage=({data:job})=>{
+      if(v!==version) return;
+      if(job.error) return fail(job.error);
+      if(job.message) return notice(job.message,true);
+      building=null;
+      notice('');
+      job.name=file.name;
+      job.sourceFile=file;
+      if(job.choose) {worker.terminate();return editor(job)}
+      activeWorker?.terminate();
+      activeWorker=worker;
+      const {model,images,...info}=job;
+      current=info;
+      model.images=images;
+      // Serialize mode changes with any viewport request still in flight.
+      let tail=Promise.resolve();
+      function request(payload,progress) {
+        const result=tail.then(()=>new Promise((resolve,reject)=>{
+          const full=[];
+          worker.onmessage=({data})=>{
+            if(data.error) reject(Error(data.error));
+            else if(data.geometry) {
+              full.push(data.geometry);
+              progress(full.length);
+            } else resolve(data.complete?full:data.results);
+          };
+          worker.onerror=()=>reject(Error('Browser renderer stopped.'));
+          worker.postMessage(payload);
+        }));
+        tail=result.then(()=>{},()=>{});
+        return result;
+      }
+      model.render=windows=>request({windows,detail:true});
+      model.prepare=progress=>request({full:true},progress);
+      window.localModel=model;
+      const label=document.createElement('span');
+      label.textContent=job.cell;
+      const escaped=label.innerHTML.replaceAll('"','&quot;');
+      show(null,file.name,job.size);
+      frame.srcdoc=html.replace('href="die.css"','href="assets/die.css"').replaceAll('<script defer src="','<script defer src="assets/')
+        .replace('<script defer src="assets/model.js"></script>','<script>const gdsModel=parent.localModel;</script>')
+        .replace('preview.webp','data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=')
+        .replaceAll('{{TITLE}}',()=>escaped);
+    };
+    worker.postMessage({file,options});
+  } catch(error) {fail(error.message)}
+}

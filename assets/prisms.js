@@ -120,6 +120,23 @@ function createPrisms() {
   gl.enable(gl.DEPTH_TEST);
   gl.enable(gl.CULL_FACE);
 
+  // Full-detail bins are immutable. Reuse their GPU buffers across frames.
+  const buffers = new Map();
+  let bytes = 0;
+  function bindBin(bin,data) {
+    let buffer=buffers.get(bin);
+    if (buffer) buffers.delete(bin);
+    else {
+      buffer=gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER,buffer);
+      gl.bufferData(gl.ARRAY_BUFFER,data,gl.STATIC_DRAW);
+      bytes+=data.byteLength;
+    }
+    buffers.set(bin,buffer);
+    gl.bindBuffer(gl.ARRAY_BUFFER,buffer);
+    gl.vertexAttribPointer(0,4,gl.FLOAT,false,0,0);
+  }
+
   function draw(ctx, v, batches, finish) {
     if (gl.isContextLost()) return false;
     if (target.width !== v.w || target.height !== v.h) {
@@ -149,13 +166,14 @@ function createPrisms() {
       }
       gl.colorMask(true,true,true,true);
     }
-    for (const { layer, z, data, mesh, opacity, relief=1, clip } of batches) {
+    for (const { layer, z, data, mesh, opacity, relief=1, clip, bin } of batches) {
       gl.uniform4fv(uniforms.clipBox,clip||full);
       gl.uniform3f(uniforms.stack, v.scale, z, layer.thickness*(.08+.92*relief));
       gl.uniform1f(uniforms.opacity,opacity);
       gl.uniform1f(uniforms.relief,relief);
       gl.uniform3fv(uniforms.tint, layer.tint);
-      gl.bufferData(gl.ARRAY_BUFFER, data, gl.STREAM_DRAW);
+      if (bin) bindBin(bin,data);
+      else gl.bufferData(gl.ARRAY_BUFFER, data, gl.STREAM_DRAW);
       if (mesh) {
         gl.uniform1i(uniforms.polygonMesh,1);
         gl.disable(gl.CULL_FACE);
@@ -168,7 +186,18 @@ function createPrisms() {
         gl.uniform1i(uniforms.polygonMesh,0);
         continue;
       }
-      gl.drawElementsInstanced(gl.TRIANGLES, 36, gl.UNSIGNED_BYTE, 0, data.length / 4);
+      // At normal incidence all side walls have zero projected area.
+      gl.drawElementsInstanced(gl.TRIANGLES, v.u===0 ? 6 : 36, gl.UNSIGNED_BYTE, 0, data.length / 4);
+    }
+    if (buffers.size) {
+      gl.bindBuffer(gl.ARRAY_BUFFER,rects);
+      gl.vertexAttribPointer(0,4,gl.FLOAT,false,0,0);
+      for (const [bin,buffer] of buffers) {
+        if (!v.lite && bytes<=128*1024*1024) break;
+        gl.deleteBuffer(buffer);
+        buffers.delete(bin);
+        bytes-=(bin.end-bin.start)*16;
+      }
     }
     ctx.save();
     if (v.solo >= 0 && !v.lite) {

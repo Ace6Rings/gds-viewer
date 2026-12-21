@@ -1,0 +1,25 @@
+;; Build with Python: from wasmtime import wat2wasm; open('assets/coords.wasm','wb').write(wat2wasm(open('assets/coords.wat').read()))
+(module
+ (memory (export "memory") 1)
+ (func $read (param $p i32) (result i32)
+  (i32.or
+   (i32.or (i32.shl (i32.load8_u (local.get $p)) (i32.const 24))
+           (i32.shl (i32.load8_u offset=1 (local.get $p)) (i32.const 16)))
+   (i32.or (i32.shl (i32.load8_u offset=2 (local.get $p)) (i32.const 8))
+           (i32.load8_u offset=3 (local.get $p)))))
+ ;; Convert an XY record in place and return its bounding box.
+ (func (export "xy") (param $p i32) (param $end i32) (result i32 i32 i32 i32)
+  (local $x i32)(local $y i32)(local $l i32)(local $r i32)(local $b i32)(local $t i32)
+  (local.set $l (local.tee $r (call $read (local.get $p))))
+  (local.set $b (local.tee $t (call $read (i32.add (local.get $p)(i32.const 4)))))
+  (loop $next
+   (local.set $x (call $read (local.get $p)))
+   (local.set $y (call $read (i32.add (local.get $p)(i32.const 4))))
+   (i32.store (local.get $p)(local.get $x))
+   (i32.store offset=4 (local.get $p)(local.get $y))
+   (if (i32.lt_s (local.get $x)(local.get $l))(then (local.set $l (local.get $x))))
+   (if (i32.gt_s (local.get $x)(local.get $r))(then (local.set $r (local.get $x))))
+   (if (i32.lt_s (local.get $y)(local.get $b))(then (local.set $b (local.get $y))))
+   (if (i32.gt_s (local.get $y)(local.get $t))(then (local.set $t (local.get $y))))
+   (br_if $next (i32.lt_u (local.tee $p (i32.add (local.get $p)(i32.const 8)))(local.get $end))))
+  (local.get $l)(local.get $b)(local.get $r)(local.get $t)))

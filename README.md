@@ -1,5 +1,19 @@
 # GDS Viewer
 
+## Browser-only viewer
+
+With **Performance mode off**, the browser prepares all selected layers in memory after the overview opens. Wait for **Preparing full detail** to finish. Zooming then uses the same geometry everywhere, with a uniform transition from the overview. The GPU caches up to 128 MiB of recently drawn rectangle buffers. Very large layouts can require several GB of system memory.
+
+With **Performance mode on**, the browser draws the current viewport on demand. To avoid allocating the full index, enable this mode before opening a large layout. Switching back to Performance mode keeps an existing index available until the layout is replaced or the page reloads.
+
+Open **GDS Viewer.html** in a recent Edge or Chrome browser for offline viewing. Generate this standalone file from a checkout with `python scripts/offline.py` (standard library only). Alternatively serve the repository as a static website, including the assets directory. All GDSII and GDS.GZ parsing and rendering run in the browser. The static page never sends design files to a server.
+
+The worker uses WebAssembly for coordinate decoding, walks cell references and arrays, and rasterizes each visible layer locally. At high zoom it adds 3D relief for rectangles. Other polygons and paths are drawn on the layer surfaces. This is a visual preview. Custom path extensions and absolute transform flags are not implemented, and large files can exceed browser memory limits. Use the KLayout launcher for OASIS, geometry verification and detailed polygon meshes.
+
+Run `python test_static.py offline` with the test layout and Playwright installed to exercise a disconnected browser. Use `python test_static.py wrapper` with WRAPPER set for the static large-layout test.
+
+## Desktop KLayout viewer
+
 Double-click **Start Viewer.cmd** on Windows. Keep its window open and use **Ctrl+C** there to stop the server. The browser opens on a loopback port. The launcher needs Python 3.10+ and installs missing dependencies in `.deps` on first use. To run manually, install `requirements.txt` and run `python viewer.py`.
 
 ## Opening a layout

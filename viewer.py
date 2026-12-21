@@ -247,8 +247,11 @@ class Handler(BaseHTTPRequestHandler):
                 if file.is_file():
                     return self.respond(file.read_bytes(),'image/webp')
                 return self.send_error(404)
-        if path in ('/','/app.js','/app.css'):
-            file=ROOT/('index.html' if path=='/' else path[1:])
+        if path=='/':
+            page=(ROOT/'index.html').read_bytes().replace(b'<body class="landing">',b'<body class="landing" data-desktop>')
+            return self.respond(page,'text/html; charset=utf-8')
+        if path in ('/app.js','/app.css'):
+            file=ROOT/path[1:]
         elif match:=re.fullmatch(r'/(demo|[a-f0-9]{24})/(index.html|die.css|tiles/\d+\.bin|(?:layout|die|model|tiles|prisms)\.js|(?:preview|lite|detail|layers/\d+)\.webp)',path):
             key,name=match.groups()
             if key=='demo':

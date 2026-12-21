@@ -25,6 +25,14 @@ function createLayoutRenderer(redraw) {
     layer.mesh = vertices;
   }
   for (const layer of layers) {
+    if (gdsModel.local) {
+      const image = gdsModel.images[layer.index];
+      layer.mask = document.createElement('canvas');
+      layer.mask.width = image.width;
+      layer.mask.height = image.height;
+      layer.mask.getContext('2d').drawImage(image,0,0);
+      image.close();
+    }
     makeMesh(layer,layer.triangles || [],layer.edges || []);
     layer.triangles = layer.edges = null;
   }
@@ -77,6 +85,7 @@ function createLayoutRenderer(redraw) {
     layers.forEach(layer => {
       const style = layer === gold ? top : layer === top ? gold : layer;
       layer.recolored = style !== layer;
+      layer.gold = layer === gold;
       const i = style.material;
       layer.color = finish.metals?.[i] ?? style.metal;
       layer.tint = layer.color.slice(1).match(/../g).map(x => parseInt(x,16)/255);
@@ -86,6 +95,9 @@ function createLayoutRenderer(redraw) {
         ? '#' + layer.tint.map((value,k) => Math.round(.72*value*255 + .28*finish.inkBase[k])
             .toString(16).padStart(2,'0')).join('')
         : finish.metals?.[i] ?? style.pigment;
+      if (gdsModel.local && !finish.metals) {
+        layer.ink = ({0:'#509a87',3:'#58afbf',5:'#63d9be',7:'#c2e2bb'})[i] ?? layer.ink;
+      }
     });
     redraw();
   }
@@ -175,11 +187,20 @@ function createLayoutRenderer(redraw) {
 
   // Render the current field of view as a single set of sharp masks. Only
   // the newest camera position waits behind an active raster request.
-  let desired, snapshot, fetching = false, timer, failedKey;
+  let desired, snapshot, fetching = false, timer, failedKey, streaming;
+  // A frame started earlier in the gesture is still useful if it covers
+  // the new camera. Compare the unpadded visible bounds in scene units.
+  let visibleBounds = [];
+  function covers(masks) {
+    return masks && visibleBounds.every(([index,l,t,r,b])=>{
+      const rect = masks.get(index)?.rect;
+      return rect && rect[0]<=l && rect[1]<=t && rect[0]+rect[2]>=r && rect[1]+rect[3]>=b;
+    });
+  }
   function requestViewport(v) {
     if (!gdsModel.viewport) return;
     const windows = [];
-    let covered = !!snapshot;
+    visibleBounds = [];
     if (v.zoom > 1 && v.scale > 1.4) {
       const tiled = v.stack.filter(item => item.layer.tiled);
       const limit = Math.min(3200,Math.floor(Math.sqrt(60000000/Math.max(1,tiled.length))));
@@ -189,10 +210,8 @@ function createLayoutRenderer(redraw) {
         const right = Math.min(v.width,box.right), bottom = Math.min(v.height,box.bottom);
         if (right<=left || bottom<=top) continue;
         // Keep the preceding sharp image during zoom and small pans.
-        const old = snapshot?.masks.get(layer.index)?.rect;
-        if (!old || old[0]>left || old[1]>top || old[0]+old[2]<right || old[1]+old[3]<bottom)
-          covered = false;
-        const pad = 64/v.cssScale;
+        visibleBounds.push([layer.index,left,top,right,bottom]);
+        const pad = (gdsModel.local ? 180 : 64)/v.cssScale;
         const x = Math.max(0,Math.floor((left-pad)/unit));
         const y = Math.max(0,Math.floor((top-pad)/unit));
         const w = Math.min(right+pad,v.width)/unit-x;
@@ -206,10 +225,17 @@ function createLayoutRenderer(redraw) {
     if (key !== desired) {
       desired = key;
       clearTimeout(timer);
-      if (key && key !== snapshot?.key) timer = setTimeout(fetchViewport,65);
+      if (key && key !== snapshot?.key) {
+        // Broad views already have the full-chip texture. Don't tie up the
+        // worker redrawing millions of shapes on the way to a close-up.
+        streaming = gdsModel.local && windows.some(row=>row[3]*unit < .17);
+        if (streaming) fetchViewport();
+        else timer = setTimeout(fetchViewport,gdsModel.local ? 180 : 65);
+      }
     }
     v.viewportReady = !!key && snapshot?.key === key;
-    v.masks = key && (covered || v.viewportReady) ? snapshot.masks : null;
+    v.partial = !!(key && snapshot && !v.viewportReady && !covers(snapshot.masks));
+    v.masks = key && (gdsModel.local || !v.partial) ? snapshot?.masks : null;
   }
 
   async function fetchViewport() {
@@ -217,6 +243,26 @@ function createLayoutRenderer(redraw) {
     if (!key || fetching || key === snapshot?.key || key === failedKey) return;
     fetching = true;
     try {
+      if (gdsModel.local) {
+        const windows = JSON.parse(key);
+        const results = await gdsModel.render(windows);
+        const masks = new Map();
+        windows.forEach(([index,x,y,step,w,h],i)=>{
+          const {image,mesh} = results[i];
+          const mask = document.createElement('canvas');
+          mask.width=w; mask.height=h;
+          mask.getContext('2d').drawImage(image,0,0);
+          image.close();
+          masks.set(index,{mask,mesh,rect:[x*unit,y*unit,w*step*unit,h*step*unit]});
+        });
+        // A growing viewport can overtake the worker on every frame. Keep
+        // expanding the sharp area even if the outer margin isn't ready yet.
+        if (desired && (desired===key || covers(masks) || !covers(snapshot?.masks))) {
+          snapshot={key,masks};
+          redraw();
+        }
+        return;
+      }
       const response = await fetch('viewport',{method:'POST',headers:{'X-GDS':'local'},body:key});
       if (!response.ok) throw Error('Viewport status '+response.status);
       const buffer = await response.arrayBuffer();
@@ -246,7 +292,7 @@ function createLayoutRenderer(redraw) {
       console.warn('Using overview until geometry is ready',error);
     } finally {
       fetching = false;
-      if (desired !== key) fetchViewport();
+      if (desired !== key && (!gdsModel.local || streaming)) fetchViewport();
     }
   }
 
@@ -277,7 +323,68 @@ function createLayoutRenderer(redraw) {
     }
   }
 
-  // Interpolate relief over several zoom steps.
+  // Skip whole runs of offscreen rectangles on every animation frame.
+  function residentRects(layer,box) {
+    const a=layer.resident;
+    if (!a?.length) return;
+    const out=layer.visibleRects ??= new Float32Array(a.length);
+    let n=0;
+    const bins=layer.bins;
+    for(let i=0;i<bins.length;i+=6) {
+      if(bins[i]>box.right || bins[i+1]>box.bottom || bins[i+2]<box.left || bins[i+3]<box.top) continue;
+      for(let j=bins[i+4];j<bins[i+5];j+=4) {
+        if(a[j]>box.right || a[j+1]>box.bottom || a[j]+a[j+2]<box.left || a[j+1]+a[j+3]<box.top) continue;
+        out[n++]=a[j]; out[n++]=a[j+1]; out[n++]=a[j+2]; out[n++]=a[j+3];
+      }
+    }
+    return out.subarray(0,n);
+  }
+
+  let fullReady=false, preparing;
+  function prepare(progress) {
+    if (fullReady) return Promise.resolve();
+    if (!preparing) preparing=gdsModel.prepare(progress).then(all=>{
+      layers.forEach((layer,i)=>layer.full=all[i]);
+      fullReady=true;
+      redraw();
+    }).finally(()=>{preparing=null});
+    return preparing;
+  }
+
+  // The complete index never depends on a camera position. Use views into
+  // its buffers and draw only bins that intersect this layer's projection.
+  function fullGeometry(v,layer,z,detail) {
+    const view=boundsAt(v,layer,z);
+    const {rects,bins}=layer.full;
+    const visible=[];
+    for(const bin of bins) {
+      const [l,b,r,t]=bin.box;
+      if(l>view.right || r<view.left || b>view.bottom || t<view.top) continue;
+      if(bin.paths) visible.push(bin);
+      if(bin.end>bin.start) detail.push({layer,z,bin,data:rects.subarray(bin.start,bin.end),
+        opacity:v.fullOpacity,relief});
+    }
+    v.paths.set(layer.index,visible);
+  }
+
+  function drawPaths(ctx,bins,layer) {
+    ctx.fillStyle=ctx.strokeStyle=layer.ink;
+    for(const {paths} of bins) {
+      for(let i=0;i<paths.length;) {
+        const count=paths[i++], width=paths[i++], cap=paths[i++];
+        const end=i+count;
+        ctx.beginPath();
+        ctx.moveTo(paths[i++],paths[i++]);
+        while(i<end) ctx.lineTo(paths[i++],paths[i++]);
+        if(width) {
+          ctx.lineWidth=width;
+          ctx.lineCap=cap===1?'round':cap===2?'square':'butt';
+          ctx.stroke();
+        } else ctx.fill();
+      }
+    }
+  }
+
   function geometry(v) {
     epoch++;
     const now = performance.now();
@@ -296,11 +403,34 @@ function createLayoutRenderer(redraw) {
     if (Math.abs(lift-relief) < .003) relief = lift;
     else redraw();
 
-    requestViewport(v);
+    if (gdsModel.local && !v.lite) {
+      v.masks=null;
+      v.paths=new Map();
+      v.viewportReady=fullReady;
+      // Crossfade the entire die at one scale, never a screen-space patch.
+      v.fullOpacity=fullReady ? smoothstep(2.7,5.2,density) : 0;
+    } else requestViewport(v);
+    // Avoid an abrupt cutoff when returning to the overview.
+    const localOpacity = blend * smoothstep(1.55,3.1,density);
     const batches = [], detail = [];
     const missing = new Map();
     let complete = true;
     for (const {layer,z} of v.stack) {
+      if (gdsModel.local) {
+        if (!v.lite) {
+          if (v.fullOpacity) fullGeometry(v,layer,z,detail);
+          continue;
+        }
+        const region=v.masks?.get(layer.index);
+        if (!localOpacity) continue;
+        if (region?.mesh?.length)
+          detail.push({layer,z,data:region.mesh,opacity:localOpacity,relief});
+        if (v.partial || !region?.mesh?.length) {
+          const rects=residentRects(layer,boundsAt(v,layer,z));
+          if (rects?.length) detail.push({layer,z,data:rects,opacity:localOpacity,relief});
+        }
+        continue;
+      }
       // Large features stay solid, including all of the gold top metal.
       if (layer.mesh.length && (layer.role==='top' || blend))
         batches.push({layer,z,data:layer.mesh,mesh:true,capLength:layer.capLength,opacity:layer.role==='top'?1:blend,relief:layer.role==='top'?1:relief});
@@ -374,6 +504,7 @@ function createLayoutRenderer(redraw) {
       layer.mask = mask;
     }
     if (layer.maskInk !== layer.ink) {
+      layer.mask.polish = null;
       const ctx = layer.mask.getContext('2d');
       ctx.globalCompositeOperation = 'source-in';
       ctx.fillStyle = layer.ink;
@@ -383,14 +514,51 @@ function createLayoutRenderer(redraw) {
     return true;
   }
 
+  // Broad highlights follow the room lights. Tint only the selected metal's
+  // alpha mask, preserving the dark channels and the underlying wiring.
+  function polish(mask,v,[left,top,width,height]=[0,0,v.width,v.height]) {
+    const x = v.c + .23*v.s, y = .23*v.c - v.s;
+    const shift = (v.u-.69)*570 + 130*v.s;
+    const stamp = [x,y,shift/500].map(n=>Math.round(n*40)).join('/');
+    if (mask.polish === stamp) return;
+    mask.polish = stamp;
+    const ink = mask.getContext('2d');
+    const dx=x*width/mask.width, dy=y*height/mask.height;
+    const norm=dx*dx+dy*dy;
+    const cx=(v.width/2-left)*mask.width/width-shift*dx/norm;
+    const cy=(v.height/2-top)*mask.height/height-shift*dy/norm;
+    const gradient=ink.createLinearGradient(cx-850*dx/norm,cy-850*dy/norm,
+                                            cx+850*dx/norm,cy+850*dy/norm);
+    for (const [p,color] of [[0,'#b4df85'],[.21,'#cde997'],[.27,'#faf8c4'],
+        [.34,'#d1e698'],[.5,'#efdc94'],[.61,'#ffc887'],[.68,'#fff1cf'],[.8,'#ffb67c'],[1,'#f69c77']])
+      gradient.addColorStop(p,color);
+    ink.globalCompositeOperation='source-in';
+    ink.fillStyle=gradient;
+    ink.fillRect(0,0,mask.width,mask.height);
+  }
+
   function coating(ctx, v, layer, separate) {
     if (layer.role === 'top' && !layer.tiled) return;
     const sparse = layer.role === 'contact' || layer.role === 'via';
     const opacity = separate ? (sparse ? .96 : .85) : layer.opacity;
-    ctx.globalAlpha = opacity;
+    const polished = gdsModel.local && layer.gold && !finish.metals;
+    ctx.globalAlpha = polished ? .99 : opacity;
     const region = v.masks?.get(layer.index);
     if (region) {
+      if (v.partial && maskReady(layer)) {
+        // Use the overview only outside the completed patch. Drawing both
+        // across the entire layer would double the opacity of thin traces.
+        if (polished) polish(layer.mask,v);
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(0,0,v.width,v.height);
+        ctx.rect(...region.rect);
+        ctx.clip('evenodd');
+        ctx.drawImage(layer.mask,0,0,v.width,v.height);
+        ctx.restore();
+      }
       if (region.ink !== layer.ink) {
+        region.mask.polish = null;
         const ink = region.mask.getContext('2d');
         ink.globalCompositeOperation = 'source-in';
         ink.fillStyle = region.ink = layer.ink;
@@ -400,9 +568,22 @@ function createLayoutRenderer(redraw) {
       ctx.beginPath();
       ctx.rect(0,0,v.width,v.height);
       ctx.clip();
+      if (polished) polish(region.mask,v,region.rect);
       ctx.drawImage(region.mask,...region.rect);
       ctx.restore();
-    } else if (maskReady(layer)) ctx.drawImage(layer.mask, 0,0,v.width,v.height);
+    } else if (v.fullOpacity) {
+      const alpha=ctx.globalAlpha;
+      if (v.fullOpacity<1 && maskReady(layer)) {
+        if (polished) polish(layer.mask,v);
+        ctx.globalAlpha=alpha*(1-v.fullOpacity);
+        ctx.drawImage(layer.mask,0,0,v.width,v.height);
+      }
+      ctx.globalAlpha=alpha*v.fullOpacity;
+      drawPaths(ctx,v.paths.get(layer.index),layer);
+    } else if (maskReady(layer)) {
+      if (polished) polish(layer.mask,v);
+      ctx.drawImage(layer.mask, 0,0,v.width,v.height);
+    }
     ctx.globalAlpha = 1;
   }
 
@@ -516,7 +697,7 @@ function createLayoutRenderer(redraw) {
   function draw(ctx, v, paintBase, reflect) {
     const separate = v.gap > 0 || v.solo >= 0;
     const batches = geometry(v);
-    if (v.masks) v.defaultStack = false;
+    if (v.masks || gdsModel.local) v.defaultStack = false;
     ctx.save();
     ctx.resetTransform();
     if (v.solo < 0) {
@@ -558,5 +739,5 @@ function createLayoutRenderer(redraw) {
     }
     ctx.restore();
   }
-  return { draw, clear, layers, finishes, setFinish, get finish() { return finish; } };
+  return { draw, clear, prepare, layers, finishes, setFinish, get finish() { return finish; } };
 }
