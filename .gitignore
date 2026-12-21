@@ -18,3 +18,5 @@ demo/
 *.oas
 *.oasis
 /GDS Viewer.html
+node_modules/
+

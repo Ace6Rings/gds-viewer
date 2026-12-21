@@ -1,8 +1,11 @@
 <!doctype html>
 <html lang="en">
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>GDS Viewer</title>
+<meta name="description" content="Interactive browser-based 3D GDSII and GDS.GZ chip layout viewer with WebAssembly coordinate decoding and layer customization.">
+<meta property="og:title" content="GDS Viewer">
+<meta property="og:description" content="Interactive browser-based 3D GDSII and GDS.GZ chip layout viewer with WebAssembly coordinate decoding and layer customization.">
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="app.css">
 <script src="app.js" defer></script>
@@ -37,7 +40,7 @@
         <use href="#chip" y="40" color="#79b6b7"/><use href="#chip" y="20" color="#96e5ba"/><use href="#chip" color="#ffdc8a"/>
       </svg>
       <strong>Drop a GDS file here</strong>
-      <span>or <u>browse files</u> on your computer</span>
+      <span>or <u>browse files</u></span>
       <small>GDSII &nbsp; · &nbsp; GDS.GZ &nbsp; · &nbsp; OASIS</small>
     </button>
     <button id="demo" hidden>View sample chip <span aria-hidden="true">→</span></button>

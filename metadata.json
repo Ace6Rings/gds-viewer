@@ -1,0 +1,4 @@
+{
+  "name": "GDS Viewer",
+  "description": "Interactive browser-based 3D GDSII and GDS.GZ chip layout viewer with WebAssembly coordinate decoding and layer customization."
+}

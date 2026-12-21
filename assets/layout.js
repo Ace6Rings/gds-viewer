@@ -98,13 +98,19 @@ function createLayoutRenderer(redraw) {
       if (gdsModel.local && !finish.metals) {
         layer.ink = ({0:'#509a87',3:'#58afbf',5:'#63d9be',7:'#c2e2bb'})[i] ?? layer.ink;
       }
+      layer.filmCache = null;
+      layer.filmStamp = null;
+      layer.bareFilmCache = null;
+      layer.bareFilmStamp = null;
     });
+    finishVersion++;
+    invalidateSnapshot();
     redraw();
   }
   const {columns, rows, unit} = gdsModel;
   const size = gdsModel.tile * unit;
   const tiles = new Map();
-  let source, gpu, blend = 0, relief = 0, lastFrame = 0;
+  let source, gpu, blend = 0, relief = 0, fullOpacity = 0, snapshotOpacity = 0, lastFrame = 0, filmBuildsLeft = 0;
   const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
   try { gpu = createPrisms(); } catch (err) { console.warn('Using software 3D', err); }
 
@@ -187,21 +193,43 @@ function createLayoutRenderer(redraw) {
 
   // Render the current field of view as a single set of sharp masks. Only
   // the newest camera position waits behind an active raster request.
-  let desired, snapshot, fetching = false, timer, failedKey, streaming;
+  let desired, snapshot, fetching = false, timer, failedKey, streaming, pendingWindows, finishVersion = 0;
+  function disposeSnapshot(snap, releaseGpu = false) {
+    if (!snap) return;
+    for (const region of snap.masks.values()) {
+      if (region.isBitmap) region.mask.close();
+    }
+    if (releaseGpu) gpu?.releaseRegions();
+  }
+  function invalidateSnapshot() {
+    clearTimeout(timer);
+    timer = null;
+    if (snapshot) {
+      disposeSnapshot(snapshot, true);
+      snapshot = null;
+    }
+    desired = failedKey = pendingWindows = null;
+  }
   // A frame started earlier in the gesture is still useful if it covers
-  // the new camera. Compare the unpadded visible bounds in scene units.
+  // the new camera at a compatible resolution.
   let visibleBounds = [];
-  function covers(masks) {
-    return masks && visibleBounds.every(([index,l,t,r,b])=>{
-      const rect = masks.get(index)?.rect;
-      return rect && rect[0]<=l && rect[1]<=t && rect[0]+rect[2]>=r && rect[1]+rect[3]>=b;
+  function covers(masks, maxStepRatio = Infinity, minStepRatio = 0) {
+    return masks && visibleBounds.every(([index,l,t,r,b,step])=>{
+      const region = masks.get(index);
+      if (!region) return false;
+      const rect = region.rect;
+      if (rect[0]>l || rect[1]>t || rect[0]+rect[2]<r || rect[1]+rect[3]<b) return false;
+      if (step && region.step) {
+        if (region.step > step * maxStepRatio || region.step < step * minStepRatio) return false;
+      }
+      return true;
     });
   }
   function requestViewport(v) {
     if (!gdsModel.viewport) return;
     const windows = [];
     visibleBounds = [];
-    if (v.zoom > 1 && v.scale > 1.4) {
+    if (v.zoom > 1.04 && v.scale > 1.05) {
       const tiled = v.stack.filter(item => item.layer.tiled);
       const limit = Math.min(3200,Math.floor(Math.sqrt(60000000/Math.max(1,tiled.length))));
       for (const {layer,z} of tiled) {
@@ -209,57 +237,87 @@ function createLayoutRenderer(redraw) {
         const left = Math.max(0,box.left), top = Math.max(0,box.top);
         const right = Math.min(v.width,box.right), bottom = Math.min(v.height,box.bottom);
         if (right<=left || bottom<=top) continue;
-        // Keep the preceding sharp image during zoom and small pans.
-        visibleBounds.push([layer.index,left,top,right,bottom]);
-        const pad = (gdsModel.local ? 180 : 64)/v.cssScale;
+        // Quantize step slightly so micro-zoom jitter hits the cached sharp mask.
+        const pad = (gdsModel.local ? 240 : 64)/v.cssScale;
         const x = Math.max(0,Math.floor((left-pad)/unit));
         const y = Math.max(0,Math.floor((top-pad)/unit));
         const w = Math.min(right+pad,v.width)/unit-x;
         const h = Math.min(bottom+pad,v.height)/unit-y;
         if (w<=0 || h<=0) continue;
-        const step = Math.max(1,Math.ceil(Math.max(w,h)/limit),Math.floor(.65/(v.scale*unit)));
-        windows.push([layer.index,x,y,step,Math.ceil(w/step),Math.ceil(h/step)]);
+        const rawStep = Math.max(1,Math.ceil(Math.max(w,h)/limit),Math.floor(.65/(v.scale*unit)));
+        const step = gdsModel.local && rawStep > 2 ? Math.ceil(rawStep / 2) * 2 : rawStep;
+        visibleBounds.push([layer.index,left,top,right,bottom,step]);
+        const polished = gdsModel.local && layer.gold && !finish.metals;
+        windows.push(gdsModel.local
+          ? [layer.index,x,y,step,Math.ceil(w/step),Math.ceil(h/step),polished?null:layer.ink]
+          : [layer.index,x,y,step,Math.ceil(w/step),Math.ceil(h/step)]);
       }
     }
     const key = windows.length ? JSON.stringify(windows) : null;
+    // Reuse the existing sharp mask during small pans and smooth zoom frames
+    // when it already covers the visible region at an appropriate resolution.
+    const goodEnough = !!(key && snapshot && covers(snapshot.masks, v.zooming ? 2.2 : 1.32, 0.45));
+    const urgent = !!(key && gdsModel.local && !covers(snapshot?.masks, 2.5, 0));
     if (key !== desired) {
       desired = key;
+      pendingWindows = windows.length ? windows : null;
       clearTimeout(timer);
-      if (key && key !== snapshot?.key) {
-        // Broad views already have the full-chip texture. Don't tie up the
-        // worker redrawing millions of shapes on the way to a close-up.
-        streaming = gdsModel.local && windows.some(row=>row[3]*unit < .17);
-        if (streaming) fetchViewport();
-        else timer = setTimeout(fetchViewport,gdsModel.local ? 180 : 65);
+      if (key && !goodEnough && key !== snapshot?.key) {
+        if (gdsModel.local) {
+          // Keep smooth zoom frames free of worker stalls; refine promptly once
+          // zooming settles, or after a short debounce if way outside the cache.
+          const delay = v.zooming ? (urgent ? 220 : 140) : (urgent ? 55 : 100);
+          streaming = false;
+          timer = setTimeout(fetchViewport, delay);
+        } else {
+          streaming = false;
+          timer = setTimeout(fetchViewport, 65);
+        }
       }
+    } else if (key && !v.zooming && !goodEnough && !fetching && !timer && key !== snapshot?.key && key !== failedKey) {
+      // Zoom animation just settled on a frame that could use sharper detail.
+      timer = setTimeout(fetchViewport, 45);
     }
-    v.viewportReady = !!key && snapshot?.key === key;
-    v.partial = !!(key && snapshot && !v.viewportReady && !covers(snapshot.masks));
+    v.viewportReady = !!key && (snapshot?.key === key || goodEnough);
+    v.partial = !!(key && snapshot && !covers(snapshot.masks));
     v.masks = key && (gdsModel.local || !v.partial) ? snapshot?.masks : null;
   }
 
   async function fetchViewport() {
+    timer = null;
     const key = desired;
+    const windows = pendingWindows;
+    const version = finishVersion;
     if (!key || fetching || key === snapshot?.key || key === failedKey) return;
     fetching = true;
     try {
       if (gdsModel.local) {
-        const windows = JSON.parse(key);
-        const results = await gdsModel.render(windows);
+        const parsed = windows || JSON.parse(key);
+        const results = await gdsModel.render(parsed);
         const masks = new Map();
-        windows.forEach(([index,x,y,step,w,h],i)=>{
+        parsed.forEach(([index,x,y,step,w,h,ink],i)=>{
           const {image,mesh} = results[i];
-          const mask = document.createElement('canvas');
-          mask.width=w; mask.height=h;
-          mask.getContext('2d').drawImage(image,0,0);
-          image.close();
-          masks.set(index,{mask,mesh,rect:[x*unit,y*unit,w*step*unit,h*step*unit]});
+          if (ink) {
+            // Non-gold masks are already tinted in the worker; draw the ImageBitmap directly.
+            masks.set(index,{mask:image,isBitmap:true,ink,step,mesh,rect:[x*unit,y*unit,w*step*unit,h*step*unit]});
+          } else {
+            const mask = document.createElement('canvas');
+            mask.width=w; mask.height=h;
+            mask.getContext('2d').drawImage(image,0,0);
+            image.close();
+            masks.set(index,{mask,isBitmap:false,step,mesh,rect:[x*unit,y*unit,w*step*unit,h*step*unit]});
+          }
         });
-        // A growing viewport can overtake the worker on every frame. Keep
-        // expanding the sharp area even if the outer margin isn't ready yet.
-        if (desired && (desired===key || covers(masks) || !covers(snapshot?.masks))) {
-          snapshot={key,masks};
+        const nextSnap = {key,masks};
+        if (version === finishVersion && desired && (desired===key || covers(masks) || !covers(snapshot?.masks))) {
+          const prev = snapshot;
+          snapshot = nextSnap;
+          // Crossfade newly arrived detail softly over the previous surface.
+          snapshotOpacity = reducedMotion.matches ? 1 : (prev ? 0.18 : 0);
+          disposeSnapshot(prev, true);
           redraw();
+        } else {
+          disposeSnapshot(nextSnap, false);
         }
         return;
       }
@@ -281,7 +339,7 @@ function createLayoutRenderer(redraw) {
         mask.height = h;
         mask.getContext('2d').drawImage(bitmap,0,0);
         bitmap.close();
-        masks.set(index,{mask,rect:[x*unit,y*unit,w*step*unit,h*step*unit]});
+        masks.set(index,{mask,step,rect:[x*unit,y*unit,w*step*unit,h*step*unit]});
       }));
       if (key === desired) {
         snapshot = {key,masks};
@@ -292,7 +350,11 @@ function createLayoutRenderer(redraw) {
       console.warn('Using overview until geometry is ready',error);
     } finally {
       fetching = false;
-      if (desired !== key && (!gdsModel.local || streaming)) fetchViewport();
+      // If the camera moved while a worker render was in flight, schedule a
+      // trailing refresh for the latest view instead of stalling until next input.
+      if (desired && desired !== key && !timer && desired !== snapshot?.key && desired !== failedKey) {
+        timer = setTimeout(fetchViewport, gdsModel.local ? 40 : 0);
+      }
     }
   }
 
@@ -323,7 +385,25 @@ function createLayoutRenderer(redraw) {
     }
   }
 
-  // Skip whole runs of offscreen rectangles on every animation frame.
+  // Collect intersecting spatial bins and coalesce contiguous [begin, end]
+  // ranges so WebGL draws directly from one immutable buffer with minimal calls.
+  function visibleResidentBins(layer, box) {
+    const bins = layer.bins;
+    if (!bins?.length || !layer.resident?.length) return null;
+    const out = [];
+    for (let i = 0; i < bins.length; i += 6) {
+      if (bins[i] > box.right || bins[i + 1] > box.bottom || bins[i + 2] < box.left || bins[i + 3] < box.top) continue;
+      const begin = bins[i + 4], end = bins[i + 5];
+      if (out.length && out[out.length - 1] === begin) {
+        out[out.length - 1] = end;
+      } else {
+        out.push(begin, end);
+      }
+    }
+    return out.length ? out : null;
+  }
+
+  // Fallback for software renderer when WebGL2 is unavailable.
   function residentRects(layer,box) {
     const a=layer.resident;
     if (!a?.length) return;
@@ -340,47 +420,243 @@ function createLayoutRenderer(redraw) {
     return out.subarray(0,n);
   }
 
-  let fullReady=false, preparing;
+  function buildFullGrid(bins) {
+    if (bins.length <= 128) return null;
+    const bounds = [Infinity, Infinity, -Infinity, -Infinity];
+    for (let i = 0; i < bins.length; i++) {
+      const b = bins[i].box;
+      if (b[0] < bounds[0]) bounds[0] = b[0];
+      if (b[1] < bounds[1]) bounds[1] = b[1];
+      if (b[2] > bounds[2]) bounds[2] = b[2];
+      if (b[3] > bounds[3]) bounds[3] = b[3];
+    }
+    const sx = bounds[2] - bounds[0], sy = bounds[3] - bounds[1];
+    if (!(sx > 0 || sy > 0)) return null;
+    const dim = Math.min(32, Math.max(4, Math.ceil(Math.sqrt(bins.length / 16))));
+    const invX = sx > 0 ? dim / sx : 0, invY = sy > 0 ? dim / sy : 0;
+    const buckets = new Map();
+    for (let i = 0; i < bins.length; i++) {
+      const bin = bins[i], b = bin.box;
+      const cx = Math.min(dim - 1, Math.max(0, Math.floor(((b[0] + b[2]) * 0.5 - bounds[0]) * invX)));
+      const cy = Math.min(dim - 1, Math.max(0, Math.floor(((b[1] + b[3]) * 0.5 - bounds[1]) * invY)));
+      const id = cy * dim + cx;
+      let cell = buckets.get(id);
+      if (!cell) buckets.set(id, cell = { box: [Infinity, Infinity, -Infinity, -Infinity], bins: [] });
+      if (b[0] < cell.box[0]) cell.box[0] = b[0];
+      if (b[1] < cell.box[1]) cell.box[1] = b[1];
+      if (b[2] > cell.box[2]) cell.box[2] = b[2];
+      if (b[3] > cell.box[3]) cell.box[3] = b[3];
+      cell.bins.push(bin);
+    }
+    return [...buckets.values()];
+  }
+
+  let fullReady=false, fullFallback=false, preparing, prepEpoch=0;
+  const prewarmQueue = [];
+  let prewarmScheduled = false;
+  function drainPrewarm() {
+    prewarmScheduled = false;
+    while (prewarmQueue.length) {
+      const { index, entry } = prewarmQueue.shift();
+      if (layers[index]?.full === entry && entry.rects?.byteLength && gpu) {
+        if (gpu.prewarmLayer(layers[index], entry.rects)) {
+          // Free the duplicate JS copy once the layer resides in GPU VRAM.
+          entry.rects = null;
+        }
+        break;
+      }
+    }
+    if (prewarmQueue.length) schedulePrewarm();
+  }
+  function schedulePrewarm() {
+    if (prewarmScheduled || !prewarmQueue.length) return;
+    prewarmScheduled = true;
+    const schedule = window.requestIdleCallback || (fn => setTimeout(fn, 16));
+    schedule(drainPrewarm);
+  }
+  function attachFullLayer(i, entry) {
+    entry.grid = buildFullGrid(entry.bins);
+    layers[i].full = entry;
+    // Upload each layer straight to GPU VRAM as it arrives and immediately
+    // release the duplicate JS ArrayBuffer so RAM stays flat at 1 layer peak.
+    if (gpu && entry.rects?.byteLength) {
+      if (gpu.prewarmLayer(layers[i], entry.rects)) {
+        entry.rects = null;
+      } else {
+        prewarmQueue.push({ index: i, entry });
+        schedulePrewarm();
+      }
+    }
+  }
   function prepare(progress) {
-    if (fullReady) return Promise.resolve();
-    if (!preparing) preparing=gdsModel.prepare(progress).then(all=>{
-      layers.forEach((layer,i)=>layer.full=all[i]);
-      fullReady=true;
+    if (fullReady || fullFallback) return Promise.resolve();
+    const visibleIndices = layers.filter(l => l.visible).map(l => l.index);
+    const total = visibleIndices.length;
+    const myEpoch = prepEpoch;
+    if (!preparing) preparing = gdsModel.prepare((count, layerIndex, geometry) => {
+      if (myEpoch !== prepEpoch) return;
+      if (geometry && typeof layerIndex === 'number' && !layers[layerIndex].full) {
+        attachFullLayer(layerIndex, geometry);
+        redraw();
+      }
+      progress(count, total);
+    }, visibleIndices).then(all => {
+      if (myEpoch !== prepEpoch) return;
+      if (all?.tooLarge) {
+        // Free partial full-detail memory immediately and stream exact viewports.
+        for (const layer of layers) layer.full = null;
+        prewarmQueue.length = 0;
+        gpu?.releaseFull();
+        fullFallback = true;
+        fullReady = false;
+        redraw();
+        return;
+      }
+      layers.forEach((layer, i) => {
+        if (!layer.full && all[i]) attachFullLayer(i, all[i]);
+      });
+      fullReady = true;
       redraw();
-    }).finally(()=>{preparing=null});
+    }).finally(() => { if (myEpoch === prepEpoch) preparing = null; });
     return preparing;
   }
 
-  // The complete index never depends on a camera position. Use views into
-  // its buffers and draw only bins that intersect this layer's projection.
-  function fullGeometry(v,layer,z,detail) {
-    const view=boundsAt(v,layer,z);
-    const {rects,bins}=layer.full;
-    const visible=[];
-    for(const bin of bins) {
-      const [l,b,r,t]=bin.box;
-      if(l>view.right || r<view.left || b>view.bottom || t<view.top) continue;
-      if(bin.paths) visible.push(bin);
-      if(bin.end>bin.start) detail.push({layer,z,bin,data:rects.subarray(bin.start,bin.end),
-        opacity:v.fullOpacity,relief});
+  // The complete index never depends on a camera position. Collect intersecting
+  // bins, coalesce contiguous [start, end] ranges per tier into minimal WebGL2
+  // draw calls, and mathematically skip tiers whose maximum feature size is
+  // strictly below the shader's minFeaturePx cutoff (100% pixel-identical).
+  function pushCoalesced(ranges, begin, end) {
+    if (end <= begin) return;
+    if (ranges.length && ranges[ranges.length - 1] === begin) {
+      ranges[ranges.length - 1] = end;
+    } else {
+      ranges.push(begin, end);
     }
-    v.paths.set(layer.index,visible);
+  }
+  function minPxFor(op) {
+    return op < 1 ? 0.22 + Math.pow(1 - op, 1.35) * 1.9 : 0.22;
+  }
+  function fullGeometry(v,layer,z,detail) {
+    if (!layer.full) return;
+    const view=boundsAt(v,layer,z);
+    const {rects,bins,grid,tiered}=layer.full;
+    const fullOp = v.fullOpacity;
+    const collectPaths = !(v.zooming && fullOp < 0.75);
+    const visible = collectPaths ? [] : null;
+    const hitBins = gpu ? [] : null;
+    const midOp = fullOp >= 1 ? 1 : smoothstep(0.12, 0.72, fullOp);
+    const fineOp = fullOp >= 1 ? 1 : smoothstep(0.42, 0.98, fullOp);
+    const drawMid = midOp > 0 && (2.0 * v.scale >= minPxFor(midOp));
+    const drawFine = fineOp > 0 && (0.45 * v.scale >= minPxFor(fineOp));
+    function visit(bin) {
+      const [l,b,r,t]=bin.box;
+      if(l>view.right || r<view.left || b>view.bottom || t<view.top) return;
+      if(visible && bin.paths) visible.push(bin);
+      if (hitBins) {
+        if (tiered ? (bin.me > bin.ms || (drawMid && bin.ce > bin.cs) || (drawFine && bin.fe > bin.fs)) : (bin.end > bin.start)) {
+          hitBins.push(bin);
+        }
+      } else if (rects) {
+        if (tiered) {
+          if (bin.me > bin.ms) detail.push({layer,z,bin,data:rects.subarray(bin.ms,bin.me),opacity:fullOp,relief});
+          if (drawMid && bin.ce > bin.cs) detail.push({layer,z,bin,data:rects.subarray(bin.cs,bin.ce),opacity:midOp,relief});
+          if (drawFine && bin.fe > bin.fs) detail.push({layer,z,bin,data:rects.subarray(bin.fs,bin.fe),opacity:fineOp,relief});
+        } else if (bin.end > bin.start) {
+          detail.push({layer,z,bin,data:rects.subarray(bin.start,bin.end),opacity:fullOp,relief});
+        }
+      }
+    }
+    if (grid) {
+      for (let i = 0; i < grid.length; i++) {
+        const gb = grid[i].box;
+        if (gb[0] > view.right || gb[2] < view.left || gb[1] > view.bottom || gb[3] < view.top) continue;
+        const list = grid[i].bins;
+        for (let j = 0; j < list.length; j++) visit(list[j]);
+      }
+    } else {
+      for (let i = 0; i < bins.length; i++) visit(bins[i]);
+    }
+    if (hitBins && hitBins.length) {
+      // Restore monotonic bin order after 2D grid traversal so contiguous
+      // row-major slices coalesce into minimal WebGL2 draw calls.
+      if (grid && hitBins.length > 1) {
+        hitBins.sort(tiered ? (a, b) => (a.ms - b.ms) || (a.cs - b.cs) || (a.fs - b.fs) : (a, b) => a.start - b.start);
+      }
+      if (tiered) {
+        const macroRanges = [], midRanges = [], fineRanges = [];
+        for (let i = 0; i < hitBins.length; i++) {
+          const bin = hitBins[i];
+          pushCoalesced(macroRanges, bin.ms, bin.me);
+          if (drawMid) pushCoalesced(midRanges, bin.cs, bin.ce);
+          if (drawFine) pushCoalesced(fineRanges, bin.fs, bin.fe);
+        }
+        if (macroRanges.length) detail.push({layer,z,data:rects,fullRanges:macroRanges,opacity:fullOp,relief});
+        if (midRanges.length) detail.push({layer,z,data:rects,fullRanges:midRanges,opacity:midOp,relief});
+        if (fineRanges.length) detail.push({layer,z,data:rects,fullRanges:fineRanges,opacity:fineOp,relief});
+      } else if (fullOp >= 1) {
+        const ranges = [];
+        for (let i = 0; i < hitBins.length; i++) pushCoalesced(ranges, hitBins[i].start, hitBins[i].end);
+        detail.push({layer,z,data:rects,fullRanges:ranges,opacity:1,relief});
+      } else {
+        const coarseRanges = [], fineRanges = [];
+        for (let i = 0; i < hitBins.length; i++) {
+          const bin = hitBins[i];
+          const mid = bin.mid ?? bin.end;
+          pushCoalesced(coarseRanges, bin.start, mid);
+          if (drawFine) pushCoalesced(fineRanges, mid, bin.end);
+        }
+        if (coarseRanges.length) detail.push({layer,z,data:rects,fullRanges:coarseRanges,opacity:fullOp,relief});
+        if (fineRanges.length) detail.push({layer,z,data:rects,fullRanges:fineRanges,opacity:fineOp,relief});
+      }
+    }
+    if (visible) v.paths.set(layer.index,visible);
+  }
+
+  // Bounded LRU cache so native Skia Path2D objects never leak on huge chips.
+  const pathCache = new Map();
+  const MAX_PATH_CACHE = 256;
+  function buildBinPaths(bin) {
+    let cached = pathCache.get(bin);
+    if (cached) {
+      pathCache.delete(bin);
+      pathCache.set(bin, cached);
+      return cached;
+    }
+    const paths = bin.paths;
+    const fills = new Path2D();
+    const strokes = [];
+    let hasFill = false;
+    for (let i = 0; i < paths.length;) {
+      const count = paths[i++], width = paths[i++], cap = paths[i++];
+      const end = i + count;
+      if (width) {
+        const p = new Path2D();
+        p.moveTo(paths[i++], paths[i++]);
+        while (i < end) p.lineTo(paths[i++], paths[i++]);
+        strokes.push({ p, width, cap: cap === 1 ? 'round' : cap === 2 ? 'square' : 'butt' });
+      } else {
+        hasFill = true;
+        fills.moveTo(paths[i++], paths[i++]);
+        while (i < end) fills.lineTo(paths[i++], paths[i++]);
+      }
+    }
+    cached = { fills: hasFill ? fills : null, strokes };
+    if (pathCache.size >= MAX_PATH_CACHE) pathCache.delete(pathCache.keys().next().value);
+    pathCache.set(bin, cached);
+    return cached;
   }
 
   function drawPaths(ctx,bins,layer) {
+    if (!bins?.length) return;
     ctx.fillStyle=ctx.strokeStyle=layer.ink;
-    for(const {paths} of bins) {
-      for(let i=0;i<paths.length;) {
-        const count=paths[i++], width=paths[i++], cap=paths[i++];
-        const end=i+count;
-        ctx.beginPath();
-        ctx.moveTo(paths[i++],paths[i++]);
-        while(i<end) ctx.lineTo(paths[i++],paths[i++]);
-        if(width) {
-          ctx.lineWidth=width;
-          ctx.lineCap=cap===1?'round':cap===2?'square':'butt';
-          ctx.stroke();
-        } else ctx.fill();
+    for (let b = 0; b < bins.length; b++) {
+      const { fills, strokes } = buildBinPaths(bins[b]);
+      if (fills) ctx.fill(fills);
+      for (let s = 0; s < strokes.length; s++) {
+        const st = strokes[s];
+        ctx.lineWidth = st.width;
+        ctx.lineCap = st.cap;
+        ctx.stroke(st.p);
       }
     }
   }
@@ -391,10 +667,9 @@ function createLayoutRenderer(redraw) {
     const elapsed = Math.max(1,now-lastFrame);
     lastFrame = now;
     const density = Math.max(v.zoom*.2, v.cssScale*Math.sqrt(Math.max(.24,v.t)));
-    // Resolve the fine lines before raising them. A grazing view otherwise
-    // presents almost exclusively side walls as soon as the mesh appears.
-    const target = v.lite ? smoothstep(4,8,density) : smoothstep(1.4,4.6,density);
-    const lift = smoothstep(2.6,8.4,density);
+    // Continuous sliding-scale progression from macro overview to crisp 3D relief.
+    const target = v.lite ? smoothstep(2.0,6.8,density) : smoothstep(1.2,4.8,density);
+    const lift = smoothstep(1.6,9.5,density);
     const step = reducedMotion.matches ? 1 : 1-Math.exp(-Math.min(32,elapsed)/95);
     blend += (target-blend)*step;
     relief += (lift-relief)*step;
@@ -403,31 +678,54 @@ function createLayoutRenderer(redraw) {
     if (Math.abs(lift-relief) < .003) relief = lift;
     else redraw();
 
-    if (gdsModel.local && !v.lite) {
+    if (gdsModel.local && !v.lite && !fullFallback) {
       v.masks=null;
       v.paths=new Map();
       v.viewportReady=fullReady;
-      // Crossfade the entire die at one scale, never a screen-space patch.
-      v.fullOpacity=fullReady ? smoothstep(2.7,5.2,density) : 0;
-    } else requestViewport(v);
+      // Wide sliding-scale crossfade across the entire die instead of a cliff.
+      const fullTarget = fullReady ? smoothstep(1.35,7.2,density) : 0;
+      const fullStep = reducedMotion.matches ? 1 : 1-Math.exp(-Math.min(32,elapsed)/95);
+      fullOpacity += (fullTarget - fullOpacity) * fullStep;
+      if (Math.abs(fullTarget - fullOpacity) < .002) fullOpacity = fullTarget;
+      else redraw();
+      v.fullOpacity = fullOpacity;
+      v.maskOpacity = 0;
+    } else {
+      fullOpacity = 0;
+      requestViewport(v);
+      const maskTarget = v.masks ? smoothstep(1.05,4.2,density) : 0;
+      const maskStep = reducedMotion.matches ? 1 : 1-Math.exp(-Math.min(32,elapsed)/110);
+      snapshotOpacity += (maskTarget - snapshotOpacity) * maskStep;
+      if (Math.abs(maskTarget - snapshotOpacity) < .003) snapshotOpacity = maskTarget;
+      else redraw();
+      v.maskOpacity = v.masks ? snapshotOpacity : 0;
+    }
+    // Warm up the WebGL2 framebuffer & shader PSO right before the sliding scale begins.
+    if (gpu && density > 1.15 && !v.fullOpacity) gpu.warmup(v.w, v.h);
     // Avoid an abrupt cutoff when returning to the overview.
-    const localOpacity = blend * smoothstep(1.55,3.1,density);
+    const localOpacity = blend * smoothstep(1.15,5.8,density);
     const batches = [], detail = [];
     const missing = new Map();
     let complete = true;
     for (const {layer,z} of v.stack) {
       if (gdsModel.local) {
-        if (!v.lite) {
+        if (!v.lite && !fullFallback) {
           if (v.fullOpacity) fullGeometry(v,layer,z,detail);
           continue;
         }
         const region=v.masks?.get(layer.index);
         if (!localOpacity) continue;
         if (region?.mesh?.length)
-          detail.push({layer,z,data:region.mesh,opacity:localOpacity,relief});
+          detail.push({layer,z,data:region.mesh,region,opacity:localOpacity,relief});
         if (v.partial || !region?.mesh?.length) {
-          const rects=residentRects(layer,boundsAt(v,layer,z));
-          if (rects?.length) detail.push({layer,z,data:rects,opacity:localOpacity,relief});
+          const box = boundsAt(v,layer,z);
+          if (gpu) {
+            const residentBins = visibleResidentBins(layer, box);
+            if (residentBins) detail.push({layer,z,data:layer.resident,residentBins,opacity:localOpacity,relief});
+          } else {
+            const rects=residentRects(layer,box);
+            if (rects?.length) detail.push({layer,z,data:rects,opacity:localOpacity,relief});
+          }
         }
         continue;
       }
@@ -545,44 +843,57 @@ function createLayoutRenderer(redraw) {
     ctx.globalAlpha = polished ? .99 : opacity;
     const region = v.masks?.get(layer.index);
     if (region) {
-      if (v.partial && maskReady(layer)) {
-        // Use the overview only outside the completed patch. Drawing both
-        // across the entire layer would double the opacity of thin traces.
+      const baseAlpha = ctx.globalAlpha;
+      const regionAlpha = v.maskOpacity ?? 1;
+      if ((v.partial || regionAlpha < 1) && maskReady(layer)) {
         if (polished) polish(layer.mask,v);
-        ctx.save();
-        ctx.beginPath();
-        ctx.rect(0,0,v.width,v.height);
-        ctx.rect(...region.rect);
-        ctx.clip('evenodd');
-        ctx.drawImage(layer.mask,0,0,v.width,v.height);
-        ctx.restore();
+        if (regionAlpha < 1) {
+          // Draw the full overview underneath so higher-detail masks glide in smoothly.
+          ctx.drawImage(layer.mask, 0, 0, v.width, v.height);
+        } else {
+          // Draw only the 4 outer strips around region.rect using direct source
+          // crops, avoiding evenodd path clipping and double-drawing thin traces.
+          const [rx,ry,rw,rh] = region.rect;
+          const mw = layer.mask.naturalWidth || layer.mask.width;
+          const mh = layer.mask.naturalHeight || layer.mask.height;
+          const sx = mw / v.width, sy = mh / v.height;
+          const cl = Math.max(0, Math.min(v.width, rx));
+          const ct = Math.max(0, Math.min(v.height, ry));
+          const cr = Math.max(0, Math.min(v.width, rx + rw));
+          const cb = Math.max(0, Math.min(v.height, ry + rh));
+          if (ct > 0) ctx.drawImage(layer.mask, 0, 0, mw, ct * sy, 0, 0, v.width, ct);
+          if (cb < v.height) ctx.drawImage(layer.mask, 0, cb * sy, mw, (v.height - cb) * sy, 0, cb, v.width, v.height - cb);
+          if (cb > ct) {
+            if (cl > 0) ctx.drawImage(layer.mask, 0, ct * sy, cl * sx, (cb - ct) * sy, 0, ct, cl, cb - ct);
+            if (cr < v.width) ctx.drawImage(layer.mask, cr * sx, ct * sy, (v.width - cr) * sx, (cb - ct) * sy, cr, ct, v.width - cr, cb - ct);
+          }
+        }
       }
-      if (region.ink !== layer.ink) {
+      if (!region.isBitmap && region.ink !== layer.ink) {
         region.mask.polish = null;
         const ink = region.mask.getContext('2d');
         ink.globalCompositeOperation = 'source-in';
         ink.fillStyle = region.ink = layer.ink;
         ink.fillRect(0,0,region.mask.width,region.mask.height);
       }
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(0,0,v.width,v.height);
-      ctx.clip();
-      if (polished) polish(region.mask,v,region.rect);
-      ctx.drawImage(region.mask,...region.rect);
-      ctx.restore();
+      if (polished && !region.isBitmap) polish(region.mask,v,region.rect);
+      if (regionAlpha > 0) {
+        ctx.globalAlpha = baseAlpha * regionAlpha;
+        ctx.drawImage(region.mask,...region.rect);
+        ctx.globalAlpha = baseAlpha;
+      }
     } else if (v.fullOpacity) {
       const alpha=ctx.globalAlpha;
       if (v.fullOpacity<1 && maskReady(layer)) {
         if (polished) polish(layer.mask,v);
         ctx.globalAlpha=alpha*(1-v.fullOpacity);
-        ctx.drawImage(layer.mask,0,0,v.width,v.height);
+        drawCroppedLayer(ctx,layer.mask,v,layer,0);
       }
       ctx.globalAlpha=alpha*v.fullOpacity;
       drawPaths(ctx,v.paths.get(layer.index),layer);
     } else if (maskReady(layer)) {
       if (polished) polish(layer.mask,v);
-      ctx.drawImage(layer.mask, 0,0,v.width,v.height);
+      drawCroppedLayer(ctx,layer.mask,v,layer,0);
     }
     ctx.globalAlpha = 1;
   }
@@ -591,7 +902,7 @@ function createLayoutRenderer(redraw) {
   // Ease in continuously in CSS pixels, independently of render resolution.
   function overcoat(ctx,v) {
     const strength = Math.min(.53, Math.max(finish.coatFloor ?? 0, Math.log2(v.cssScale + .35) * .135));
-    if (!strength) return;
+    if (strength < 0.005) return;
     const coat = ctx.createLinearGradient(0,0,v.width,v.height*.4);
     [0,.32,.62,1].forEach((stop,i) => coat.addColorStop(stop,finish.coat[i]));
     ctx.globalAlpha = strength;
@@ -686,15 +997,163 @@ function createLayoutRenderer(redraw) {
     ctx.globalAlpha = 1;
   }
 
-  function clear() {
+  function clear(releaseFull = false) {
     queue = [];
-    desired = snapshot = failedKey = null;
+    invalidateSnapshot();
     tiles.clear();
+    pathCache.clear();
+    if (releaseFull) {
+      prepEpoch++;
+      preparing = null;
+      prewarmQueue.length = 0;
+      gpu?.releaseFull();
+      fullReady = fullFallback = false;
+      for (const layer of layers) layer.full = null;
+    }
+    for (const layer of layers) {
+      layer.filmCache = null;
+      layer.filmStamp = null;
+      layer.bareFilmCache = null;
+      layer.bareFilmStamp = null;
+    }
     cacheBytes=0;
-    blend = relief = 0;
+    blend = relief = fullOpacity = snapshotOpacity = 0;
+  }
+
+  function renderFilmToCache(v, layer, reflect, modeTag, stamp, refBucket) {
+    const cacheKey = modeTag === 0 ? 'filmCache' : 'bareFilmCache';
+    const stampKey = modeTag === 0 ? 'filmStamp' : 'bareFilmStamp';
+    const existing = layer[cacheKey];
+    const hasCompatibleKey = existing && layer[stampKey]?.startsWith(finishVersion + '|' + (v.lite ? 'L|' : 'H|') + layer.ink + '|');
+    // Stagger cosmetic angle/reflection rebakes across frames (max 2/frame) when
+    // a compatible cache already exists, preventing multi-layer hitching spikes.
+    if (hasCompatibleKey && (v.zooming || filmBuildsLeft <= 0)) {
+      if (!v.zooming) redraw();
+      return existing;
+    }
+    if (hasCompatibleKey) filmBuildsLeft--;
+    const long = Math.max(v.width, v.height);
+    const maxDim = modeTag === 0 ? (v.lite ? 512 : 1024) : 256;
+    const scale = Math.min(1, maxDim / long);
+    const cw = Math.max(1, Math.round(v.width * scale));
+    const ch = Math.max(1, Math.round(v.height * scale));
+    const off = existing || document.createElement('canvas');
+    if (off.width !== cw || off.height !== ch) {
+      off.width = cw;
+      off.height = ch;
+    }
+    const octx = off.getContext('2d');
+    octx.setTransform(scale, 0, 0, scale, 0, 0);
+    octx.clearRect(0, 0, v.width, v.height);
+    const warm = layer.role === 'poly' || layer.role === 'contact' || layer.role === 'via';
+    const base = octx.createLinearGradient(0, 0, v.width, v.height * .4);
+    if (finish.face) {
+      [0, .36, .68, 1].forEach((stop, i) => base.addColorStop(stop, finish.face[i]));
+    } else {
+      base.addColorStop(0, warm ? '#281e1b' : '#0c1b1e');
+      base.addColorStop(.45, warm ? '#382d24' : '#142b25');
+      base.addColorStop(1, warm ? '#2a2021' : '#151d29');
+    }
+    octx.fillStyle = base;
+    octx.fillRect(0, 0, v.width, v.height);
+    if (finish.metals && layer.role !== 'top') {
+      octx.fillStyle = finish.inkBase ? '#090b1480' : '#090b14c4';
+      octx.fillRect(0, 0, v.width, v.height);
+      octx.fillStyle = layer.ink + (finish.inkBase ? '13' : '23');
+      octx.fillRect(0, 0, v.width, v.height);
+    }
+    let ready = true;
+    if (modeTag === 0) {
+      ready = maskReady(layer);
+      if (ready) coating(octx, v, layer, true);
+    }
+    octx.save();
+    reflect(v.cssScale, .52, octx);
+    octx.restore();
+    layer[cacheKey] = off;
+    layer[stampKey] = ready ? stamp + refBucket : null;
+    return off;
+  }
+
+  function drawCroppedLayer(ctx, img, v, layer, z) {
+    const box = boundsAt(v, layer, z);
+    const cl = Math.max(0, box.left);
+    const ct = Math.max(0, box.top);
+    const cr = Math.min(v.width, box.right);
+    const cb = Math.min(v.height, box.bottom);
+    if (cr <= cl || cb <= ct) return false;
+    const iw = img.naturalWidth || img.width;
+    const ih = img.naturalHeight || img.height;
+    if (!iw || !ih) return false;
+    const sx = cl * iw / v.width;
+    const sy = ct * ih / v.height;
+    const sw = (cr - cl) * iw / v.width;
+    const sh = (cb - ct) * ih / v.height;
+    ctx.drawImage(img, sx, sy, sw, sh, cl, ct, cr - cl, cb - ct);
+    return true;
+  }
+
+  function paintFilmCached(ctx, v, layer, z, reflect) {
+    // Skip layers whose projected quad falls completely outside the viewport.
+    const box = boundsAt(v, layer, z);
+    if (box.right <= 0 || box.bottom <= 0 || box.left >= v.width || box.top >= v.height) return;
+    // Only bypass the film cache when an actively updated high-res viewport
+    // patch mask must be drawn directly over this layer.
+    const region = v.masks?.get(layer.index);
+    if (region && (v.maskOpacity ?? 1) > 0) {
+      film(ctx, v, layer, z);
+      ctx.save();
+      transform(ctx, v, z);
+      reflect(v.cssScale, .52);
+      ctx.restore();
+      return;
+    }
+    // Quantize view angle and reflection strength so zooming/panning (including
+    // Performance mode) always hits pre-baked offscreen layer textures with
+    // zero repeated soft-light/screen/color-dodge blend passes per frame.
+    const refStrength = 0.84 - 0.55 * smoothstep(0, 1, (v.cssScale - 0.75) / 4);
+    const baseStamp = finishVersion + '|' + (v.lite ? 'L|' : 'H|') + layer.ink + '|' +
+      Math.round(v.c * 60) + '|' + Math.round(v.s * 60) + '|' + Math.round(v.u * 40) + '|';
+    const refBucket = Math.round(refStrength * 10);
+    const fullStamp = baseStamp + refBucket;
+    const f = (!v.lite && layer.full) ? (v.fullOpacity || 0) : 0;
+    const sparse = layer.role === 'contact' || layer.role === 'via';
+    const pathAlpha = sparse ? .96 : .85;
+
+    ctx.save();
+    transform(ctx, v, z);
+    if (f < 1) {
+      const maskFilm = layer.filmStamp === fullStamp && layer.filmCache
+        ? layer.filmCache
+        : renderFilmToCache(v, layer, reflect, 0, baseStamp, refBucket);
+      drawCroppedLayer(ctx, maskFilm, v, layer, z);
+      // Lazily pre-bake bareFilmCache before the user reaches the transition
+      // threshold so crossing into fullOpacity > 0 hits cache on every layer.
+      if (f === 0 && !v.zooming && filmBuildsLeft > 0 &&
+          (!layer.bareFilmCache || !layer.bareFilmStamp?.startsWith(finishVersion + '|' + (v.lite ? 'L|' : 'H|') + layer.ink + '|'))) {
+        filmBuildsLeft--;
+        renderFilmToCache(v, layer, reflect, 1, baseStamp, refBucket);
+        redraw();
+      }
+    }
+    if (f > 0) {
+      const bareFilm = layer.bareFilmStamp === fullStamp && layer.bareFilmCache
+        ? layer.bareFilmCache
+        : renderFilmToCache(v, layer, reflect, 1, baseStamp, refBucket);
+      if (f < 1) ctx.globalAlpha = f;
+      drawCroppedLayer(ctx, bareFilm, v, layer, z);
+      const bins = v.paths?.get(layer.index);
+      if (bins?.length) {
+        ctx.globalAlpha = pathAlpha * f;
+        drawPaths(ctx, bins, layer);
+      }
+      ctx.globalAlpha = 1;
+    }
+    ctx.restore();
   }
 
   function draw(ctx, v, paintBase, reflect) {
+    filmBuildsLeft = 2;
     const separate = v.gap > 0 || v.solo >= 0;
     const batches = geometry(v);
     if (v.masks || gdsModel.local) v.defaultStack = false;
@@ -722,11 +1181,7 @@ function createLayoutRenderer(redraw) {
       ctx.resetTransform();
     }
     function paintFilm({layer,z}) {
-      film(ctx,v,layer,z);
-      ctx.save();
-      transform(ctx,v,z);
-      reflect(v.cssScale, .52);
-      ctx.restore();
+      paintFilmCached(ctx, v, layer, z, reflect);
     }
     if (separate && gpu) v.stack.forEach(paintFilm);
     if (!gpu?.draw(ctx,v,batches,finish)) {

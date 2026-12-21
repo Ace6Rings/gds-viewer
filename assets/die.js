@@ -286,16 +286,18 @@
 
   function animate() {
     if (zoomGoal) {
-      const now=performance.now();
-      const t=1-Math.exp(-Math.min(50,now-zoomGoal.time)/62);
-      zoomGoal.time=now;
-      const delta=Math.log(zoomGoal.zoom/zoom);
-      const next=Math.abs(delta)<.001 ? zoomGoal.zoom : zoom*Math.exp(delta*t);
-      const ratio=(next-zoom)/(zoomGoal.zoom-zoom || 1);
-      panX+=(zoomGoal.x-panX)*ratio;
-      panY+=(zoomGoal.y-panY)*ratio;
-      zoom=next;
-      if (next===zoomGoal.zoom) zoomGoal=null;
+      const now = performance.now();
+      const dt = Math.min(50, Math.max(0, now - zoomGoal.time));
+      const t = 1 - Math.exp(-dt / 52);
+      zoomGoal.time = now;
+      const delta = Math.log(zoomGoal.zoom / zoom);
+      const next = Math.abs(delta) < .0015 ? zoomGoal.zoom : zoom * Math.exp(delta * t);
+      const span = zoomGoal.zoom - zoom;
+      const ratio = span ? Math.max(0, Math.min(1, (next - zoom) / span)) : 1;
+      panX += (zoomGoal.x - panX) * ratio;
+      panY += (zoomGoal.y - panY) * ratio;
+      zoom = next;
+      if (next === zoomGoal.zoom) zoomGoal = null;
       else requestDraw();
     }
     if (!transition) return;
@@ -360,18 +362,23 @@
     for (const [x, y] of top) ctx.lineTo(x, y + drop);
     ctx.closePath();
     ctx.fillStyle = '#121819';
-    // A broad cast shadow and a narrower, darker contact shadow at the base.
-    const spread = Math.min(30, 42 * scale) * dpr;
-    ctx.shadowColor = 'rgba(16, 25, 33, .37)';
-    ctx.shadowBlur = mode.checked ? 6 : spread;
-    ctx.shadowOffsetY = spread * 0.56;
-    ctx.shadowOffsetX = -spread * 0.3;
-    ctx.fill();
-    if (!mode.checked) {
-      ctx.shadowBlur = spread * 0.24;
-      ctx.shadowOffsetX = 0;
-      ctx.shadowOffsetY = spread * 0.08;
-      ctx.shadowColor = 'rgba(12, 21, 29, .52)';
+    // Skip expensive full-slab Gaussian shadow blurs while actively zooming.
+    if (!zoomGoal) {
+      // A broad cast shadow and a narrower, darker contact shadow at the base.
+      const spread = Math.min(30, 42 * scale) * dpr;
+      ctx.shadowColor = 'rgba(16, 25, 33, .37)';
+      ctx.shadowBlur = mode.checked ? 6 : spread;
+      ctx.shadowOffsetY = spread * 0.56;
+      ctx.shadowOffsetX = -spread * 0.3;
+      ctx.fill();
+      if (!mode.checked) {
+        ctx.shadowBlur = spread * 0.24;
+        ctx.shadowOffsetX = 0;
+        ctx.shadowOffsetY = spread * 0.08;
+        ctx.shadowColor = 'rgba(12, 21, 29, .52)';
+        ctx.fill();
+      }
+    } else {
       ctx.fill();
     }
     ctx.restore();
@@ -424,8 +431,10 @@
     ctx.rotate(-angle);
     const radius = Math.hypot(width, height) / 2;
     function coat(blend, gradient, opacity = 1) {
+      const alpha = opacity * strength;
+      if (alpha < 0.005) return;
       ctx.globalCompositeOperation = blend;
-      ctx.globalAlpha = opacity * strength;
+      ctx.globalAlpha = alpha;
       ctx.fillStyle = gradient;
       ctx.fillRect(-radius, -radius, 2 * radius, 2 * radius);
     }
@@ -493,16 +502,23 @@
     return {left: 157 * side, right: options.hidden ? 74 * side : 226};
   }
 
+  const zoomOutput = die.querySelector('output');
+  const outButton = button('out');
+  const inButton = button('in');
+  let canvasRect = { left: 0, top: 0, width: 0, height: 0 };
+  let lastScaleLen = '', lastScaleText = '', lastZoomText = '', lastListOpacity = '';
+  let lastOutDisabled = null, lastInDisabled = null, lastOverhead = null;
+
   const composite = document.createElement('canvas');
   function draw() {
     frame = 0;
-    const w = canvas.clientWidth, h = canvas.clientHeight;
+    const w = canvasRect.width || canvas.clientWidth, h = canvasRect.height || canvas.clientHeight;
     if (!w || !h || !preview.naturalWidth) return;
     animate();
     // Supersample fine routing on standard screens and bound the framebuffer
     // size on large displays. Performance mode stays at one pixel per CSS px.
-    const dpr = mode.checked ? 1 : Math.max(1, Math.min(3,
-      Math.max(2, window.devicePixelRatio || 1), Math.sqrt(6000000 / (w*h))));
+    const dpr = mode.checked ? 1 : Math.max(1, Math.min(2,
+      Math.max(1.5, window.devicePixelRatio || 1), Math.sqrt(3600000 / (w*h))));
     const pw = Math.round(w * dpr), ph = Math.round(h * dpr);
     if (canvas.width !== pw || canvas.height !== ph) {
       canvas.width = pw;
@@ -515,8 +531,12 @@
     const t = Math.cos(tilt), u = Math.sin(tilt);
     // Overhead projection is identical in both modes, including framing.
     const amount = separation();
-    die.classList.toggle('overhead', solo < 0 && amount < .01);
-    list.style.opacity = solo < 0 && die.clientWidth > 710 && !picker.offsetWidth ? amount : 1;
+    const overhead = solo < 0 && amount < .01;
+    if (overhead !== lastOverhead) die.classList.toggle('overhead', lastOverhead = overhead);
+    const nextListOpacity = String(solo < 0 && w > 710 && !picker.offsetWidth ? amount : 1);
+    if (nextListOpacity !== lastListOpacity) {
+      list.style.opacity = lastListOpacity = nextListOpacity;
+    }
     const spacing = gap * smooth(tilt / .48) * (1050 / Math.max(1, layout.layers.filter(l => l.role !== 'via').length)) * spacingControl.valueAsNumber / 100;
     const stack = [];
     let base = 0;
@@ -533,7 +553,7 @@
     const boxW = Math.abs(fc) * width + Math.abs(fs) * height;
     const boxH = (Math.abs(fs)*width + Math.abs(fc)*height)*ft + (depth+topZ)*fu;
     const {left, right} = margins();
-    const narrow = die.clientWidth <= 710;
+    const narrow = w <= 710;
     const space = w - left - right;
     const fit = Math.min(space * 0.94 / boxW, (h - (narrow ? 148 : 116)) / boxH);
     const scale = zoom * Math.max(0.01, Math.min(fit, space * 0.85 / width));
@@ -542,16 +562,39 @@
     const x0 = ox - scale * (c*width - s*height) / 2;
     const y0 = oy - scale * t * (s*width + c*height) / 2;
     if (solo < 0) {
+      const drop = depth*u*scale;
       const top = corners.map(([x,y]) => [
         x0 + scale*(c*x - s*y), y0 + scale*t*(s*x + c*y)
       ]);
-      drawWalls(top, depth*u*scale, scale, dpr);
+      // Skip slab shadow blurs and dicing edge textures only when every padded
+      // viewport corner lies strictly inside the projected rotated die top quad.
+      const pad = Math.min(30, 42 * scale) * 1.6 + 16;
+      const cross0 = (top[1][0]-top[0][0])*(top[2][1]-top[1][1]) - (top[1][1]-top[0][1])*(top[2][0]-top[1][0]);
+      const sign = cross0 >= 0 ? 1 : -1;
+      let edgesOffscreen = cross0 !== 0;
+      if (edgesOffscreen) {
+        const viewCorners = [[-pad,-pad],[w+pad,-pad],[w+pad,h+pad],[-pad,h+pad]];
+        for (let ci = 0; ci < 4 && edgesOffscreen; ci++) {
+          const px = viewCorners[ci][0], py = viewCorners[ci][1];
+          for (let i = 0; i < 4; i++) {
+            const ax = top[i][0], ay = top[i][1];
+            const bx = top[(i+1)&3][0], by = top[(i+1)&3][1];
+            const ex = bx - ax, ey = by - ay;
+            const len = Math.hypot(ex, ey);
+            if (!len || sign * (ex*(py-ay) - ey*(px-ax)) / len < 0) {
+              edgesOffscreen = false;
+              break;
+            }
+          }
+        }
+      }
+      if (!edgesOffscreen) drawWalls(top, drop, scale, dpr);
     }
     const density = scale*dpr;
     const defaultStack = solo < 0 && gold.selectedIndex === 0 && layout.layers.every(l => l.visible === (l.role !== 'via'));
     const view = { w:pw, h:ph, x:x0*dpr, y:y0*dpr, scale:density, cssScale:scale, width, height,
       occlusion:spacing ? 1 : 0, c,s,t,u,stack,gap:spacing,solo,zoom,defaultStack,
-      lightX,lightY,lite:mode.checked };
+      lightX,lightY,lite:mode.checked,zooming:!!zoomGoal };
     function paintBase(target) {
       if (!gdsModel.local && !detail.src && (refined || (!gdsModel.progressive && density > 1.1))) {
         detail.onload = requestDraw;
@@ -599,11 +642,16 @@
     const physicalScale = scale / gdsModel.umPerUnit;
     const decade = 10 ** Math.floor(Math.log10(82 / physicalScale));
     const length = [5,2,1].find(n => n * decade * physicalScale <= 82.001) * decade;
-    scaleBar.style.setProperty('--length', length * physicalScale + 'px');
-    scaleBar.textContent = Number(length.toPrecision(3)) + ' \u00b5m';
-    die.querySelector('output').value = +zoom.toFixed(1) + '×';
-    button('out').disabled = zoom <= 0.5;
-    button('in').disabled = zoom >= maxZoom;
+    const scaleLen = (length * physicalScale).toFixed(1) + 'px';
+    if (scaleLen !== lastScaleLen) scaleBar.style.setProperty('--length', lastScaleLen = scaleLen);
+    const scaleText = Number(length.toPrecision(3)) + ' \u00b5m';
+    if (scaleText !== lastScaleText) scaleBar.textContent = lastScaleText = scaleText;
+    const zoomText = +zoom.toFixed(1) + '×';
+    if (zoomText !== lastZoomText) zoomOutput.value = lastZoomText = zoomText;
+    const outDisabled = zoom <= 0.5;
+    if (outDisabled !== lastOutDisabled) outButton.disabled = lastOutDisabled = outDisabled;
+    const inDisabled = zoom >= maxZoom;
+    if (inDisabled !== lastInDisabled) inButton.disabled = lastInDisabled = inDisabled;
   }
 
   function magnify(factor, x = 0, y = 0) {
@@ -636,41 +684,106 @@
     requestDraw();
   }
 
+  let spacePan = false, lastTap = null, lastTouchZoom = 0;
+  document.addEventListener('keydown', e => {
+    if (e.code === 'Space' && !e.target?.closest?.('input,select,textarea,button')) {
+      spacePan = true;
+      canvas.style.cursor = 'grab';
+      e.preventDefault();
+    }
+  });
+  document.addEventListener('keyup', e => {
+    if (e.code === 'Space') {
+      spacePan = false;
+      canvas.style.cursor = '';
+    }
+  });
+  window.addEventListener('blur', () => { spacePan = false; pointers.clear(); canvas.style.cursor = ''; });
+
+  function zoomAtPoint(clientX, clientY) {
+    const cw = canvasRect.width || canvas.clientWidth;
+    const ch = canvasRect.height || canvas.clientHeight;
+    if (zoom >= maxZoom * 0.75) {
+      moveTo({
+        angle, tilt,
+        zoom: 1, panX: 0, panY: 0
+      });
+    } else {
+      magnify(2.2, clientX - canvasRect.left - cw / 2, clientY - canvasRect.top - ch / 2);
+    }
+  }
+
   canvas.oncontextmenu = event => event.preventDefault();
+  canvas.ondblclick = e => {
+    if (performance.now() - lastTouchZoom < 500) return;
+    canvasRect = canvas.getBoundingClientRect();
+    zoomAtPoint(e.clientX, e.clientY);
+  };
   canvas.onpointerdown = e => {
+    canvasRect = canvas.getBoundingClientRect();
+    if (document.activeElement !== canvas) canvas.focus({ preventScroll: true });
     canvas.setPointerCapture(e.pointerId);
     pointers.set(e.pointerId, e);
+    if (e.pointerType === 'touch' && pointers.size === 1) {
+      const now = performance.now();
+      if (lastTap && now - lastTap.time < 320 && Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 28) {
+        lastTap = null;
+        lastTouchZoom = now;
+        zoomAtPoint(e.clientX, e.clientY);
+      } else {
+        lastTap = { time: now, x: e.clientX, y: e.clientY };
+      }
+    } else if (pointers.size > 1) {
+      lastTap = null;
+    }
   };
-  canvas.onlostpointercapture = e => pointers.delete(e.pointerId);
+  const endPointer = e => pointers.delete(e.pointerId);
+  canvas.onpointerup = endPointer;
+  canvas.onpointercancel = endPointer;
+  canvas.onlostpointercapture = endPointer;
   canvas.onpointermove = e => {
     const old = pointers.get(e.pointerId);
     if (!old) return;
     pointers.set(e.pointerId, e);
     const dx = e.clientX - old.clientX, dy = e.clientY - old.clientY;
+    if (lastTap && Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) > 12) lastTap = null;
     if (pointers.size === 1) {
-      drag(dx, dy, e.shiftKey || e.buttons === 2);
+      drag(dx, dy, e.shiftKey || spacePan || e.buttons === 2 || e.buttons === 4);
     } else if (pointers.size === 2) {
       const other = [...pointers.values()].find(p => p !== e);
       const dist = p => Math.hypot(p.clientX - other.clientX, p.clientY - other.clientY);
+      const cw = canvasRect.width || canvas.clientWidth;
+      const ch = canvasRect.height || canvas.clientHeight;
       magnify(dist(e) / Math.max(1, dist(old)),
-        (old.offsetX + other.offsetX - canvas.clientWidth) / 2,
-        (old.offsetY + other.offsetY - canvas.clientHeight) / 2);
+        (old.clientX + other.clientX) / 2 - canvasRect.left - cw / 2,
+        (old.clientY + other.clientY) / 2 - canvasRect.top - ch / 2);
       drag(dx / 2, dy / 2, true);
     }
   };
   canvas.addEventListener('wheel', e => {
-    if ((zoom <= 0.5 && e.deltaY > 0) || (zoom >= maxZoom && e.deltaY < 0)) return;
+    const targetZoom = zoomGoal ? zoomGoal.zoom : zoom;
+    if ((targetZoom <= 0.5 && zoom <= 0.5 && e.deltaY > 0) ||
+        (targetZoom >= maxZoom && zoom >= maxZoom && e.deltaY < 0)) return;
     e.preventDefault();
-    const delta = e.deltaY * (e.deltaMode ? 16 : 1);
-    magnify(Math.exp(-delta * 0.002), e.offsetX - canvas.clientWidth / 2,
-      e.offsetY - canvas.clientHeight / 2);
+    const cw = canvasRect.width || canvas.clientWidth;
+    const ch = canvasRect.height || canvas.clientHeight;
+    const modeScale = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? ch : 1;
+    const delta = e.deltaY * modeScale;
+    // Trackpad pinch gestures set ctrlKey and emit much smaller deltaY ticks.
+    const sensitivity = e.ctrlKey ? 0.01 : 0.002;
+    magnify(Math.exp(-delta * sensitivity),
+      e.clientX - canvasRect.left - cw / 2,
+      e.clientY - canvasRect.top - ch / 2);
   }, { passive: false });
   canvas.onkeydown = e => {
     const arrows = { ArrowLeft: [-14, 0], ArrowRight: [14, 0], ArrowUp: [0, -14], ArrowDown: [0, 14] };
+    const k = e.key.toLowerCase();
     if (Object.hasOwn(arrows, e.key)) drag(...arrows[e.key], e.shiftKey);
     else if (e.key === '+' || e.key === '=') magnify(1.5);
     else if (e.key === '-') magnify(1 / 1.5);
-    else if (e.key === 'Home') reset();
+    else if (e.key === 'Home' || k === 'r') moveTo({ ...(exploded && solo < 0 ? stackView : assembledView), zoom: 1, panX: 0, panY: 0 });
+    else if (k === 'e') explode.click();
+    else if (k === 't') button('top').click();
     else return;
     e.preventDefault();
   };
@@ -695,6 +808,7 @@
     const label = full ? 'Close viewer' : 'Expand viewer';
     button('expand').title = label;
     button('expand').setAttribute('aria-label',label);
+    canvasRect = canvas.getBoundingClientRect();
   });
   button('expand').onclick = async () => {
     if (document.fullscreenElement === die) return document.exitFullscreen();
@@ -706,6 +820,7 @@
     die.parentElement.style.minHeight = die.offsetHeight + 'px';
     dialog.append(die);
     dialog.showModal();
+    canvasRect = canvas.getBoundingClientRect();
     button('expand').title = 'Close viewer';
     button('expand').setAttribute('aria-label', 'Close viewer');
     canvas.focus();
@@ -714,20 +829,27 @@
     document.querySelector('#gds').style.minHeight = '';
 
     placeViewer();
+    canvasRect = canvas.getBoundingClientRect();
     button('expand').focus({ preventScroll: true });
   };
 
   async function prepareDetail() {
     if (!gdsModel.local) return;
-    if (mode.checked) { quality(''); return; }
-    const progress=n=>{
-      if(!mode.checked) quality('Preparing full detail · '+n+'/'+layout.layers.length);
+    if (mode.checked) {
+      gdsModel.stopWorkers?.();
+      quality('');
+      return;
+    }
+    const visibleCount = layout.layers.filter(l => l.visible).length;
+    const progress=(n, total=visibleCount)=>{
+      if(!mode.checked) quality('Preparing full detail · '+n+'/'+total);
     };
-    progress(0);
+    progress(0, visibleCount);
     try {
       await layout.prepare(progress);
       quality('');
     } catch(error) {
+      if (error?.cancelled) return;
       console.warn(error);
       mode.checked=true;
       quality('Full detail unavailable · Performance mode');
@@ -735,11 +857,11 @@
     }
   }
   mode.onchange = () => {
-    prepareDetail();
     try { localStorage.setItem('gds-performance', mode.checked ? 'on' : 'off'); } catch {}
-    layout.clear();
+    layout.clear(mode.checked);
     detail.removeAttribute('src');
     detail = new Image();
+    prepareDetail();
     requestDraw();
   };
   function start() {
@@ -749,7 +871,11 @@
     updateSpacing();
     updateControls();
     placeViewer();
-    new ResizeObserver(requestDraw).observe(canvas);
+    new ResizeObserver(() => {
+      canvasRect = canvas.getBoundingClientRect();
+      requestDraw();
+    }).observe(canvas);
+    canvasRect = canvas.getBoundingClientRect();
     reset();
   }
   if (preview.complete && preview.naturalWidth) start();

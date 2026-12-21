@@ -1,5 +1,14 @@
 const local = !document.body.hasAttribute('data-desktop');
-let building, activeWorker;
+let building, activeWorker, activePool = [], cancelPool = null;
+function terminatePool() {
+  for (const w of activePool) w.terminate();
+  activePool = [];
+  if (cancelPool) {
+    const fn = cancelPool;
+    cancelPool = null;
+    fn();
+  }
+}
 const $ = selector => document.querySelector(selector);
 const frame=$('iframe'), dialog=$('dialog'), statusBox=$('aside');
 let current, editing, rows, version=0, transfer, pending;
@@ -29,6 +38,7 @@ function cancel(){
   ++version;
   building?.terminate();
   building=null;
+  terminatePool();
   transfer?.abort();
   stopJob(pending);
   pending=null;
@@ -239,30 +249,78 @@ async function buildLocal(file,options,v) {
       job.sourceFile=file;
       if(job.choose) {worker.terminate();return editor(job)}
       activeWorker?.terminate();
+      terminatePool();
       activeWorker=worker;
       const {model,images,...info}=job;
       current=info;
       model.images=images;
+      const modelMeta = {
+        cell: model.cell,
+        origin: model.origin,
+        unit: model.unit,
+        width: model.width,
+        height: model.height,
+        pairs: model.layers.map(l => l.pair),
+      };
+      const workerUrl = window.offline?.worker || 'assets/local-worker.js';
+      let currentWorker = worker;
+      let workerNeedsFile = false;
+      function ensureWorker() {
+        if (!currentWorker) {
+          currentWorker = activeWorker = new Worker(workerUrl);
+          workerNeedsFile = true;
+        }
+        return currentWorker;
+      }
+      function releaseWorker() {
+        if (currentWorker) {
+          currentWorker.terminate();
+          if (activeWorker === currentWorker) activeWorker = null;
+          currentWorker = null;
+          workerNeedsFile = true;
+        }
+      }
       // Serialize mode changes with any viewport request still in flight.
       let tail=Promise.resolve();
       function request(payload,progress) {
         const result=tail.then(()=>new Promise((resolve,reject)=>{
+          const w = ensureWorker();
+          const msg = workerNeedsFile ? {...payload, file, modelMeta} : payload;
           const full=[];
-          worker.onmessage=({data})=>{
+          w.onmessage=({data})=>{
             if(data.error) reject(Error(data.error));
+            else if(data.tooLarge) resolve({tooLarge:true});
             else if(data.geometry) {
-              full.push(data.geometry);
-              progress(full.length);
-            } else resolve(data.complete?full:data.results);
+              workerNeedsFile = false;
+              const idx = data.layerIndex ?? full.length;
+              full[idx] = data.geometry;
+              const doneCount = full.filter(Boolean).length;
+              progress(doneCount, idx, data.geometry);
+            } else {
+              workerNeedsFile = false;
+              resolve(data.complete?full:data.results);
+            }
           };
-          worker.onerror=()=>reject(Error('Browser renderer stopped.'));
-          worker.postMessage(payload);
+          w.onerror=()=>reject(Error('Browser renderer stopped.'));
+          w.postMessage(msg);
         }));
         tail=result.then(()=>{},()=>{});
         return result;
       }
       model.render=windows=>request({windows,detail:true});
-      model.prepare=progress=>request({full:true},progress);
+      model.prepare=(progress,visibleIndices)=>{
+        const indices = visibleIndices?.length ? visibleIndices : modelMeta.pairs.map((_,i)=>i);
+        const payload = currentWorker && !workerNeedsFile
+          ? {full:true, visibleIndices:indices}
+          : {prepareLayers:indices};
+        return request(payload,progress).then(res=>{
+          // All visible layers are now resident in GPU VRAM: terminate the worker
+          // immediately to reclaim the entire parsed GDSII WASM + JS heap.
+          if (res && !res.tooLarge) releaseWorker();
+          return res;
+        });
+      };
+      model.stopWorkers=terminatePool;
       window.localModel=model;
       const label=document.createElement('span');
       label.textContent=job.cell;

@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>{{TITLE}} | 3D GDS</title>
   <link rel="stylesheet" href="die.css">
   <script defer src="model.js"></script>
@@ -14,7 +14,7 @@
 <div id="gds">
           <figure class="die" aria-label="{{TITLE}} interactive 3D GDS viewer">
             <img src="preview.webp" alt="{{TITLE}} die layout" />
-            <canvas hidden tabindex="0" aria-label="{{TITLE}} die. Use arrow keys to rotate, Shift and arrows to pan, plus or minus to zoom, and Home to reset."></canvas>
+            <canvas hidden tabindex="0" aria-label="{{TITLE}} die. Use arrow keys to rotate, Shift and arrows to pan, plus or minus to zoom, E to explode, T for top view, and Home or R to reset."></canvas>
             <figcaption>
               <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="1"/><path d="M9 9h6v6H9zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/></svg>
               {{TITLE}} <span> / 3D GDS</span>
@@ -76,8 +76,8 @@
             </div>
             <div class="die-scale" hidden></div>
             <div class="die-help" hidden>
-              <span>Drag to rotate · Scroll to zoom · Shift-drag to pan</span>
-              <span>Drag to rotate · Pinch to zoom</span>
+              <span>Drag to rotate · Scroll/pinch zoom · Space-drag pan</span>
+              <span>Drag · Pinch or double-tap to zoom</span>
             </div>
             <div class="die-zoom" hidden>
               <button type="button" data-action="out" aria-label="Zoom out">−</button>

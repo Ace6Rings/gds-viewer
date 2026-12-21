@@ -38,8 +38,8 @@ section{overflow:auto;max-height:51dvh}
 .row span{font:12px Consolas,monospace}
 footer{justify-content:flex-end;margin-top:14px}
 [hidden]{display:none!important}
-@media(max-width:820px){#size{display:none}#file{margin-right:auto}header{padding:0 10px;gap:6px}button{padding:8px}}
-@media(max-width:570px){header{height:52px}h1{font-size:14px;gap:6px;margin-right:auto}h1 svg{width:21px}#file{display:none}button{font-size:12px}dialog{padding:10px}.row{grid-template-columns:17px 48px 1fr 78px 24px 24px;font-size:12px}}
+@media(max-width:820px){#size{display:none}#file{margin-right:auto}header{padding:0 max(10px,env(safe-area-inset-right)) 0 max(10px,env(safe-area-inset-left));gap:6px}button{padding:8px}}
+@media(max-width:570px){header{height:52px}h1{font-size:14px;gap:6px;margin-right:auto}h1 svg{width:21px}#file{display:none}button{font-size:12px}dialog{padding:12px;width:98%}.row{grid-template-columns:24px 48px minmax(64px,1fr) 76px 32px 32px;min-height:38px;font-size:12px}.row input[type=checkbox]{width:20px;height:20px}.row button{min-height:32px}}
 body{grid-template-columns:minmax(0,1fr)}
 body.landing :is(#file,#size,#open),body:not(.landing) :is(#welcome,#local){display:none}
 #local{margin-left:auto;display:flex;align-items:center;gap:6px}

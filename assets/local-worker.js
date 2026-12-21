@@ -3,8 +3,10 @@ const cells = new Map(), referenced = new Set();
 let data, dbu, root, model;
 const empty = () => [Infinity,Infinity,-Infinity,-Infinity];
 function include(box,x,y,r=x,t=y) {
-  box[0]=Math.min(box[0],x); box[1]=Math.min(box[1],y);
-  box[2]=Math.max(box[2],r); box[3]=Math.max(box[3],t);
+  if(x<box[0]) box[0]=x;
+  if(y<box[1]) box[1]=y;
+  if(r>box[2]) box[2]=r;
+  if(t>box[3]) box[3]=t;
 }
 function real(p) {
   let mantissa=0;
@@ -13,16 +15,96 @@ function real(p) {
   return (head&128?-1:1)*mantissa*16**((head&127)-78);
 }
 const int = p => data.getInt32(p,true);
+function growMemory(memory, neededBytes) {
+  const curBytes = memory.buffer.byteLength;
+  const extra = neededBytes - curBytes;
+  if (extra <= 0) return;
+  const minPages = Math.ceil(extra / 65536);
+  const curPages = curBytes >>> 16;
+  // Grow exponentially while capping single jumps at 256 MiB to avoid over-allocating.
+  const doublePages = Math.min(Math.max(curPages, 256), 4096);
+  try {
+    memory.grow(Math.max(minPages, doublePages));
+  } catch {
+    memory.grow(Math.max(64, minPages));
+  }
+}
+function pushShape(bin, start, end, width, cap) {
+  let used = bin.used;
+  let arr = bin.shapes;
+  if (used + 4 > arr.length) {
+    const next = new Uint32Array(arr.length * 2);
+    next.set(arr);
+    bin.shapes = arr = next;
+  }
+  arr[used] = start;
+  arr[used + 1] = end;
+  arr[used + 2] = width;
+  arr[used + 3] = cap;
+  bin.used = used + 4;
+}
+function buildGrid(items, getBox) {
+  const count = items.length;
+  if (count <= 64) return null;
+  const bounds = empty();
+  for (let i = 0; i < count; i++) {
+    const b = getBox(items[i]);
+    include(bounds, b[0], b[1], b[2], b[3]);
+  }
+  const spanX = bounds[2] - bounds[0];
+  const spanY = bounds[3] - bounds[1];
+  if (!(spanX > 0 || spanY > 0)) return null;
+  const dim = Math.min(64, Math.max(4, Math.ceil(Math.sqrt(count / 16))));
+  const invX = spanX > 0 ? dim / spanX : 0;
+  const invY = spanY > 0 ? dim / spanY : 0;
+  const buckets = new Map();
+  // Assign every item to exactly one coarse cell by its center, while storing
+  // the exact union bounding box of all members so spanning shapes are never missed.
+  for (let i = 0; i < count; i++) {
+    const item = items[i];
+    const b = getBox(item);
+    const cx = Math.min(dim - 1, Math.max(0, Math.floor(((b[0] + b[2]) * 0.5 - bounds[0]) * invX)));
+    const cy = Math.min(dim - 1, Math.max(0, Math.floor(((b[1] + b[3]) * 0.5 - bounds[1]) * invY)));
+    const id = cy * dim + cx;
+    let bucket = buckets.get(id);
+    if (!bucket) buckets.set(id, bucket = { box: empty(), items: [] });
+    include(bucket.box, b[0], b[1], b[2], b[3]);
+    bucket.items.push(item);
+  }
+  return [...buckets.values()];
+}
+function refWorldBox(ref, childBox) {
+  const [i, j, k, m] = ref.m;
+  const sdx = ref.dx * (ref.cols - 1), sdy = ref.dy * (ref.cols - 1);
+  const sex = ref.ex * (ref.rows - 1), sey = ref.ey * (ref.rows - 1);
+  const al = childBox[0] * i + childBox[1] * k, ar = childBox[2] * i + childBox[3] * k;
+  const al2 = childBox[0] * i + childBox[3] * k, ar2 = childBox[2] * i + childBox[1] * k;
+  const bl = childBox[0] * j + childBox[1] * m, br = childBox[2] * j + childBox[3] * m;
+  const bl2 = childBox[0] * j + childBox[3] * m, br2 = childBox[2] * j + childBox[1] * m;
+  return [
+    ref.x + Math.min(al, ar, al2, ar2) + Math.min(0, sdx) + Math.min(0, sex),
+    ref.y + Math.min(bl, br, bl2, br2) + Math.min(0, sdy) + Math.min(0, sey),
+    ref.x + Math.max(al, ar, al2, ar2) + Math.max(0, sdx) + Math.max(0, sex),
+    ref.y + Math.max(bl, br, bl2, br2) + Math.max(0, sdy) + Math.max(0, sey),
+  ];
+}
 async function parse(file) {
   const wasm=await WebAssembly.instantiate(self.coords ?? await (await fetch('coords.wasm')).arrayBuffer());
   const {memory,xy}=wasm.instance.exports;
   const gzip=new DataView(await file.slice(0,2).arrayBuffer()).getUint16(0)===0x1f8b;
+  // Pre-size WASM linear memory once for uncompressed GDSII files.
+  if (!gzip && file.size > 0) {
+    growMemory(memory, file.size);
+  }
   const stream=gzip ? file.stream().pipeThrough(new DecompressionStream('gzip')) : file.stream();
   let length=0;
+  let bytes=new Uint8Array(memory.buffer);
   for await(const chunk of stream) {
-    const extra=length+chunk.length-memory.buffer.byteLength;
-    if(extra>0) memory.grow(Math.max(64,Math.ceil(extra/65536)));
-    new Uint8Array(memory.buffer,length,chunk.length).set(chunk);
+    if (length + chunk.length > memory.buffer.byteLength) {
+      growMemory(memory, length + chunk.length);
+      bytes = new Uint8Array(memory.buffer);
+    }
+    bytes.set(chunk, length);
     length+=chunk.length;
   }
   data=new DataView(memory.buffer,0,length);
@@ -37,7 +119,7 @@ async function parse(file) {
       case 6: case 18:
         name=decoder.decode(new Uint8Array(memory.buffer,a,n-4)).replace(/\0+$/,'');
         if(type===6) {
-          cell={name,groups:new Map(),refs:[],bounds:new Map()};
+          cell={name,groups:new Map(),refs:[],bounds:new Map(),allBounds:empty(),refsGrid:null};
           cells.set(name,cell);
         }
         break;
@@ -59,8 +141,8 @@ async function parse(file) {
           xy(start,end);
         } else if(kind===8 || kind===9 || kind===45) {
           const key=layer+'/'+datatype;
-          if(!cell.groups.has(key)) cell.groups.set(key,{box:empty(),bins:new Map()});
-          const group=cell.groups.get(key);
+          let group=cell.groups.get(key);
+          if(!group) cell.groups.set(key,group={box:empty(),bins:new Map(),grid:null});
           const [l,b,r,t]=xy(start,end), pad=width/2;
           include(group.box,l-pad,b-pad,r+pad,t+pad);
           // Group nearby records so a zoom only revisits intersecting bins.
@@ -68,9 +150,9 @@ async function parse(file) {
           const span=Math.max(1,Math.round(64/dbu));
           const id=Math.floor(l/span)*4294967296+Math.floor(b/span);
           let bin=group.bins.get(id);
-          if(!bin) group.bins.set(id,bin={box:empty(),shapes:[]});
+          if(!bin) group.bins.set(id,bin={box:empty(),shapes:new Uint32Array(64),used:0});
           include(bin.box,l-pad,b-pad,r+pad,t+pad);
-          bin.shapes.push(start,end,kind===9?width:0,cap);
+          pushShape(bin,start,end,kind===9?width:0,cap);
         }
         break;
       case 17:
@@ -79,7 +161,8 @@ async function parse(file) {
           const c=mag*Math.cos(angle), s=mag*Math.sin(angle);
           cell.refs.push({name,x,y,cols,rows,m:[c,s,flip?s:-s,flip?-c:c],
             dx:array?(int(start+8)-x)/cols:0,dy:array?(int(start+12)-y)/cols:0,
-            ex:array?(int(start+16)-x)/rows:0,ey:array?(int(start+20)-y)/rows:0});
+            ex:array?(int(start+16)-x)/rows:0,ey:array?(int(start+20)-y)/rows:0,
+            worldBox:null});
           referenced.add(name);
         }
         kind=0; break;
@@ -92,22 +175,44 @@ function measure(cell) {
   if(!cell || cell.busy) throw Error('Missing or circular cell reference.');
   if(cell.done) return;
   cell.busy=true;
-  for(const [key,g] of cell.groups) cell.bounds.set(key,g.box.slice());
+  for(const [key,g] of cell.groups) {
+    cell.bounds.set(key,g.box.slice());
+    include(cell.allBounds, g.box[0], g.box[1], g.box[2], g.box[3]);
+    // Trim oversized trailing capacity and build a coarse spatial index for dense groups.
+    const bins = [...g.bins.values()];
+    for (let i = 0; i < bins.length; i++) {
+      const bin = bins[i];
+      if (bin.shapes.length > 64 && bin.used * 2 < bin.shapes.length) {
+        bin.shapes = bin.shapes.slice(0, bin.used);
+      }
+    }
+    g.binList = bins;
+    g.grid = buildGrid(bins, b => b.box);
+    g.bins = null;
+  }
   for(const ref of cell.refs) {
     const child=cells.get(ref.name);
     measure(child);
     const [a,b,c,d]=ref.m;
+    const dx=ref.dx*(ref.cols-1),dy=ref.dy*(ref.cols-1);
+    const ex=ref.ex*(ref.rows-1),ey=ref.ey*(ref.rows-1);
     for(const [key,box] of child.bounds) {
-      if(!cell.bounds.has(key)) cell.bounds.set(key,empty());
-      const out=cell.bounds.get(key);
+      let out=cell.bounds.get(key);
+      if(!out) cell.bounds.set(key,out=empty());
       for(const x of [box[0],box[2]]) for(const y of [box[1],box[3]]) {
         const u=ref.x+a*x+c*y,v=ref.y+b*x+d*y;
-        const dx=ref.dx*(ref.cols-1),dy=ref.dy*(ref.cols-1);
-        const ex=ref.ex*(ref.rows-1),ey=ref.ey*(ref.rows-1);
         include(out,u+Math.min(0,dx)+Math.min(0,ex),v+Math.min(0,dy)+Math.min(0,ey),
           u+Math.max(0,dx)+Math.max(0,ex),v+Math.max(0,dy)+Math.max(0,ey));
       }
     }
+    if (child.allBounds[0] <= child.allBounds[2]) {
+      ref.worldBox = refWorldBox(ref, child.allBounds);
+      include(cell.allBounds, ref.worldBox[0], ref.worldBox[1], ref.worldBox[2], ref.worldBox[3]);
+    }
+  }
+  if (cell.refs.length > 64) {
+    const boundedRefs = cell.refs.filter(r => r.worldBox);
+    cell.refsGrid = buildGrid(boundedRefs, r => r.worldBox);
   }
   cell.busy=false; cell.done=true;
 }
@@ -115,77 +220,140 @@ function measure(cell) {
 // A bounded rectangle sample is resident in the viewer before the first
 // wheel event. Sample across the entire hierarchy, even on very dense dies.
 let sample, seen;
-function paint(ctx,cell,key,a,b,c,d,e,f,rects) {
-  const box=cell.bounds.get(key);
-  if(!box) return;
-  const [l,bottom,r,t]=box;
-  if(e+Math.max(a*l,a*r)+Math.max(c*bottom,c*t)<0 ||
-     f+Math.max(b*l,b*r)+Math.max(d*bottom,d*t)<0 ||
-     e+Math.min(a*l,a*r)+Math.min(c*bottom,c*t)>ctx.canvas.width ||
-     f+Math.min(b*l,b*r)+Math.min(d*bottom,d*t)>ctx.canvas.height) return;
-  const group=cell.groups.get(key);
-  if(group) for(const {box:[x0,y0,x1,y1],shapes} of group.bins.values()) {
-    if(e+Math.max(a*x0,a*x1)+Math.max(c*y0,c*y1)<0 ||
-       f+Math.max(b*x0,b*x1)+Math.max(d*y0,d*y1)<0 ||
-       e+Math.min(a*x0,a*x1)+Math.min(c*y0,c*y1)>ctx.canvas.width ||
-       f+Math.min(b*x0,b*x1)+Math.min(d*y0,d*y1)>ctx.canvas.height) continue;
-    // Transform in double precision before passing pixel coordinates to Canvas.
-    for(let k=0;k<shapes.length;k+=4) {
-      const p=shapes[k],end=shapes[k+1],width=shapes[k+2];
-      const x=int(p),y=int(p+4),u=a*x+c*y+e,v=b*x+d*y+f;
-      if(!width && end-p===40 && Math.abs(a*b)<1e-18 &&
-          ((x===int(p+8) && y===int(p+28) && int(p+16)===int(p+24) && int(p+20)===int(p+12)) ||
-           (y===int(p+12) && x===int(p+24) && int(p+16)===int(p+8) && int(p+20)===int(p+28)))) {
-        const dx=int(p+16)-x,dy=int(p+20)-y,w=a*dx+c*dy,h=b*dx+d*dy;
-        const left=Math.min(u,u+w),top=Math.min(v,v+h);
-        if(left>ctx.canvas.width || top>ctx.canvas.height || left+Math.abs(w)<0 || top+Math.abs(h)<0) continue;
-        ctx.fillRect(u,v,w,h);
-        if(sample) {
-          const slot=seen<sample.length/4 ? seen : Math.floor(Math.random()*(seen+1));
-          seen++;
-          if(slot<sample.length/4) {
-            sample[slot*4]=left;
-            sample[slot*4+1]=top;
-            sample[slot*4+2]=Math.abs(w);
-            sample[slot*4+3]=Math.abs(h);
-          }
+function paintShapes(ctx, bin, cw, ch, ortho, a, b, c, d, e, f, rects) {
+  const bx = bin.box;
+  if(e+Math.max(a*bx[0],a*bx[2])+Math.max(c*bx[1],c*bx[3])<0 ||
+     f+Math.max(b*bx[0],b*bx[2])+Math.max(d*bx[1],d*bx[3])<0 ||
+     e+Math.min(a*bx[0],a*bx[2])+Math.min(c*bx[1],c*bx[3])>cw ||
+     f+Math.min(b*bx[0],b*bx[2])+Math.min(d*bx[1],d*bx[3])>ch) return;
+  const shapes = bin.shapes;
+  const used = bin.used;
+  // Transform in double precision before passing pixel coordinates to Canvas.
+  for(let k=0;k<used;k+=4) {
+    const p=shapes[k],end=shapes[k+1],width=shapes[k+2];
+    const x=int(p),y=int(p+4),u=a*x+c*y+e,v=b*x+d*y+f;
+    if(!width && end-p===40 && ortho &&
+        ((x===int(p+8) && y===int(p+28) && int(p+16)===int(p+24) && int(p+20)===int(p+12)) ||
+         (y===int(p+12) && x===int(p+24) && int(p+16)===int(p+8) && int(p+20)===int(p+28)))) {
+      const dx=int(p+16)-x,dy=int(p+20)-y,w=a*dx+c*dy,h=b*dx+d*dy;
+      const aw=w<0?-w:w, ah=h<0?-h:h;
+      const left=w<0?u+w:u, top=h<0?v+h:v;
+      if(left>cw || top>ch || left+aw<0 || top+ah<0) continue;
+      ctx.fillRect(u,v,w,h);
+      if(sample) {
+        const cap=sample.length/4;
+        const slot=seen<cap ? seen : Math.floor(Math.random()*(seen+1));
+        seen++;
+        if(slot<cap) {
+          const s4=slot*4;
+          sample[s4]=left;
+          sample[s4+1]=top;
+          sample[s4+2]=aw;
+          sample[s4+3]=ah;
         }
-        if(rects) rects.push(left,top,Math.abs(w),Math.abs(h));
-      } else {
-        ctx.beginPath(); ctx.moveTo(u,v);
-        for(let j=p+8;j<end;j+=8) {
-          const X=int(j),Y=int(j+4);
-          ctx.lineTo(a*X+c*Y+e,b*X+d*Y+f);
-        }
-        if(width) {
-          ctx.lineWidth=width*Math.hypot(a,b);
-          ctx.lineCap=shapes[k+3]===1?'round':shapes[k+3]===2?'square':'butt';
-          ctx.stroke();
-        } else ctx.fill();
       }
-    }
-  }
-  for(const ref of cell.refs) {
-    const child=cells.get(ref.name);
-    if(!child.bounds.has(key)) continue;
-    const [i,j,k,m]=ref.m;
-    for(let row=0;row<ref.rows;row++) for(let col=0;col<ref.cols;col++) {
-      const x=ref.x+col*ref.dx+row*ref.ex,y=ref.y+col*ref.dy+row*ref.ey;
-      paint(ctx,child,key,a*i+c*j,b*i+d*j,a*k+c*m,b*k+d*m,a*x+c*y+e,b*x+d*y+f,rects);
+      // Keep every resolvable rectangle or long thin wire for 3D relief;
+      // sub-0.4px specks in both axes are already drawn in the raster mask.
+      if(rects && (aw>=0.4 || ah>=0.4)) rects.push(left,top,aw,ah);
+    } else {
+      ctx.beginPath(); ctx.moveTo(u,v);
+      for(let j=p+8;j<end;j+=8) {
+        const X=int(j),Y=int(j+4);
+        ctx.lineTo(a*X+c*Y+e,b*X+d*Y+f);
+      }
+      if(width) {
+        ctx.lineWidth=width*Math.hypot(a,b);
+        ctx.lineCap=shapes[k+3]===1?'round':shapes[k+3]===2?'square':'butt';
+        ctx.stroke();
+      } else ctx.fill();
     }
   }
 }
-function render([index,x,y,step,w,h],detail) {
+function paintRef(ctx, ref, key, cw, ch, a, b, c, d, e, f, rects) {
+  const child=cells.get(ref.name);
+  const cb=child.bounds.get(key);
+  if(!cb) return;
+  const [i,j,k,m]=ref.m;
+  const na=a*i+c*j, nb=b*i+d*j, nc=a*k+c*m, nd=b*k+d*m;
+  const countC=ref.cols-1, countR=ref.rows-1;
+  // Skip entire offscreen arrays in O(1) instead of testing every instance.
+  if(countC || countR) {
+    const sdx=ref.dx*countC, sdy=ref.dy*countC, sex=ref.ex*countR, sey=ref.ey*countR;
+    const al=cb[0]*i+cb[1]*k, ar=cb[2]*i+cb[3]*k;
+    const al2=cb[0]*i+cb[3]*k, ar2=cb[2]*i+cb[1]*k;
+    const bl=cb[0]*j+cb[1]*m, br=cb[2]*j+cb[3]*m;
+    const bl2=cb[0]*j+cb[3]*m, br2=cb[2]*j+cb[1]*m;
+    const gx0=ref.x+Math.min(al,ar,al2,ar2)+Math.min(0,sdx)+Math.min(0,sex);
+    const gx1=ref.x+Math.max(al,ar,al2,ar2)+Math.max(0,sdx)+Math.max(0,sex);
+    const gy0=ref.y+Math.min(bl,br,bl2,br2)+Math.min(0,sdy)+Math.min(0,sey);
+    const gy1=ref.y+Math.max(bl,br,bl2,br2)+Math.max(0,sdy)+Math.max(0,sey);
+    if(e+Math.max(a*gx0,a*gx1)+Math.max(c*gy0,c*gy1)<0 ||
+       f+Math.max(b*gx0,b*gx1)+Math.max(d*gy0,d*gy1)<0 ||
+       e+Math.min(a*gx0,a*gx1)+Math.min(c*gy0,c*gy1)>cw ||
+       f+Math.min(b*gx0,b*gx1)+Math.min(d*gy0,d*gy1)>ch) return;
+  }
+  for(let row=0;row<ref.rows;row++) for(let col=0;col<ref.cols;col++) {
+    const x=ref.x+col*ref.dx+row*ref.ex,y=ref.y+col*ref.dy+row*ref.ey;
+    paint(ctx,child,key,na,nb,nc,nd,a*x+c*y+e,b*x+d*y+f,rects);
+  }
+}
+function paint(ctx,cell,key,a,b,c,d,e,f,rects) {
+  const box=cell.bounds.get(key);
+  if(!box) return;
+  const cw=ctx.canvas.width, ch=ctx.canvas.height;
+  const [l,bottom,r,t]=box;
+  if(e+Math.max(a*l,a*r)+Math.max(c*bottom,c*t)<0 ||
+     f+Math.max(b*l,b*r)+Math.max(d*bottom,d*t)<0 ||
+     e+Math.min(a*l,a*r)+Math.min(c*bottom,c*t)>cw ||
+     f+Math.min(b*l,b*r)+Math.min(d*bottom,d*t)>ch) return;
+  const group=cell.groups.get(key);
+  if(group) {
+    const ortho=Math.abs(a*b)<1e-18;
+    const grid=group.grid;
+    if(grid) {
+      for(let g=0;g<grid.length;g++) {
+        const gb=grid[g].box;
+        if(e+Math.max(a*gb[0],a*gb[2])+Math.max(c*gb[1],c*gb[3])<0 ||
+           f+Math.max(b*gb[0],b*gb[2])+Math.max(d*gb[1],d*gb[3])<0 ||
+           e+Math.min(a*gb[0],a*gb[2])+Math.min(c*gb[1],c*gb[3])>cw ||
+           f+Math.min(b*gb[0],b*gb[2])+Math.min(d*gb[1],d*gb[3])>ch) continue;
+        const items=grid[g].items;
+        for(let i=0;i<items.length;i++) paintShapes(ctx,items[i],cw,ch,ortho,a,b,c,d,e,f,rects);
+      }
+    } else {
+      const bins=group.binList;
+      for(let i=0;i<bins.length;i++) paintShapes(ctx,bins[i],cw,ch,ortho,a,b,c,d,e,f,rects);
+    }
+  }
+  const refsGrid=cell.refsGrid;
+  if(refsGrid) {
+    for(let g=0;g<refsGrid.length;g++) {
+      const gb=refsGrid[g].box;
+      if(e+Math.max(a*gb[0],a*gb[2])+Math.max(c*gb[1],c*gb[3])<0 ||
+         f+Math.max(b*gb[0],b*gb[2])+Math.max(d*gb[1],d*gb[3])<0 ||
+         e+Math.min(a*gb[0],a*gb[2])+Math.min(c*gb[1],c*gb[3])>cw ||
+         f+Math.min(b*gb[0],b*gb[2])+Math.min(d*gb[1],d*gb[3])>ch) continue;
+      const items=refsGrid[g].items;
+      for(let i=0;i<items.length;i++) paintRef(ctx,items[i],key,cw,ch,a,b,c,d,e,f,rects);
+    }
+  } else {
+    const refs=cell.refs;
+    for(let i=0;i<refs.length;i++) paintRef(ctx,refs[i],key,cw,ch,a,b,c,d,e,f,rects);
+  }
+}
+function render([index,x,y,step,w,h,ink],detail) {
   const canvas=new OffscreenCanvas(w,h), ctx=canvas.getContext('2d');
-  ctx.fillStyle=ctx.strokeStyle='#fff';
+  ctx.fillStyle=ctx.strokeStyle=ink||'#fff';
   const rects=detail && step*model.unit<.25?[]:null;
   paint(ctx,root,model.layers[index].pair,1/step,0,0,-1/step,
     -(model.origin[0]+x)/step,(model.origin[1]-y)/step,rects);
   const mesh=new Float32Array(rects||[]);
+  const scale=step*model.unit;
+  const ox=x*model.unit, oy=y*model.unit;
   for(let i=0;i<mesh.length;i+=4) {
-    mesh[i]=(mesh[i]*step+x)*model.unit;
-    mesh[i+1]=(mesh[i+1]*step+y)*model.unit;
-    mesh[i+2]*=step*model.unit; mesh[i+3]*=step*model.unit;
+    mesh[i]=mesh[i]*scale+ox;
+    mesh[i+1]=mesh[i+1]*scale+oy;
+    mesh[i+2]*=scale; mesh[i+3]*=scale;
   }
   return {image:canvas.transferToImageBitmap(),mesh};
 }
@@ -195,6 +363,65 @@ const styles={
   via:[4,.48,'#e5a35e','#dcb17a',.68],metal:[5,.48,'#70c6ab','#77b8a0',.66],
   upper:[7,.58,'#c2d9ba','#b6d0b3',.70],top:[9,1.05,'#ffda83','#ffda83',.80]
 };
+function packResident(coords) {
+  const count = coords.length;
+  const rectCount = count >>> 2;
+  if (!rectCount) return { packed: coords, bins: [] };
+  // Two-pass counting sort into 32x32 row-major spatial buckets using only 4 KB
+  // of temp memory so adjacent bins stay contiguous for WebGL draw coalescing.
+  const NUM = 1024;
+  const counts = new Int32Array(NUM);
+  const keys = new Uint16Array(rectCount);
+  for (let i = 0; i < rectCount; i++) {
+    const j = i << 2;
+    const bx = Math.min(31, Math.max(0, Math.floor(coords[j] / 48)));
+    const by = Math.min(31, Math.max(0, Math.floor(coords[j + 1] / 48)));
+    const k = (by << 5) | bx;
+    keys[i] = k;
+    counts[k]++;
+  }
+  const offsets = new Int32Array(NUM);
+  let sum = 0;
+  for (let k = 0; k < NUM; k++) {
+    offsets[k] = sum;
+    sum += counts[k] << 2;
+  }
+  const packed = new Float32Array(count);
+  const write = offsets.slice();
+  const bins = [];
+  const binBoxes = new Float32Array(NUM * 4);
+  for (let k = 0; k < NUM; k++) {
+    const b4 = k << 2;
+    binBoxes[b4] = Infinity;
+    binBoxes[b4 + 1] = Infinity;
+    binBoxes[b4 + 2] = -Infinity;
+    binBoxes[b4 + 3] = -Infinity;
+  }
+  for (let i = 0; i < rectCount; i++) {
+    const k = keys[i];
+    const j = i << 2;
+    const x = coords[j], y = coords[j + 1], w = coords[j + 2], h = coords[j + 3];
+    const o = write[k];
+    packed[o] = x;
+    packed[o + 1] = y;
+    packed[o + 2] = w;
+    packed[o + 3] = h;
+    write[k] = o + 4;
+    const b4 = k << 2;
+    if (x < binBoxes[b4]) binBoxes[b4] = x;
+    if (y < binBoxes[b4 + 1]) binBoxes[b4 + 1] = y;
+    if (x + w > binBoxes[b4 + 2]) binBoxes[b4 + 2] = x + w;
+    if (y + h > binBoxes[b4 + 3]) binBoxes[b4 + 3] = y + h;
+  }
+  for (let k = 0; k < NUM; k++) {
+    if (!counts[k]) continue;
+    const b4 = k << 2;
+    const begin = offsets[k];
+    const end = begin + (counts[k] << 2);
+    bins.push(binBoxes[b4], binBoxes[b4 + 1], binBoxes[b4 + 2], binBoxes[b4 + 3], begin, end);
+  }
+  return { packed, bins };
+}
 async function build(file,options) {
   postMessage({message:'Reading GDSII locally…'});
   await parse(file);
@@ -241,69 +468,78 @@ async function build(file,options) {
     layers,cell:root.name,overview:layers.map(()=>[])};
   const step=Math.max(W,H)/Math.min(3072,Math.sqrt(90000000/layers.length));
   const images=[];
+  // Cap the resident preview budget so 400 MB files stay smooth while zooming;
+  // exact shapes for zoomed viewports still stream from the worker on demand.
+  const perLayerCap=Math.min(200000,Math.floor(1800000/layers.length));
   for(let i=0;i<layers.length;i++) {
     postMessage({message:'Drawing '+layers[i].name+' · '+(i+1)+'/'+layers.length});
     seen=0;
-    sample=new Float32Array(4*Math.min(450000,Math.floor(3500000/layers.length)));
+    sample=new Float32Array(4*perLayerCap);
     images.push(render([i,0,0,step,Math.max(1,Math.round(W/step)),Math.max(1,Math.round(H/step))],false).image);
     const coords=sample.slice(0,Math.min(sample.length,4*seen));
-    for(let j=0;j<coords.length;j++) coords[j]*=step*unit;
-    // Store the preview in spatial order. The viewer can reject a bin
-    // without walking every rectangle in it during camera motion.
-    const buckets=new Map();
-    for(let j=0;j<coords.length;j+=4) {
-      const key=Math.floor(coords[j]/48)+32*Math.floor(coords[j+1]/48);
-      if(!buckets.has(key)) buckets.set(key,[]);
-      buckets.get(key).push(j);
-    }
-    const packed=new Float32Array(coords.length), bins=[];
-    let offset=0;
-    for(const bucket of buckets.values()) {
-      const box=empty(), begin=offset;
-      for(const j of bucket) {
-        include(box,coords[j],coords[j+1],coords[j]+coords[j+2],coords[j+1]+coords[j+3]);
-        for(let k=0;k<4;k++) packed[offset++]=coords[j+k];
-      }
-      bins.push(...box,begin,offset);
-    }
+    const s=step*unit;
+    for(let j=0;j<coords.length;j++) coords[j]*=s;
+    const {packed,bins}=packResident(coords);
     layers[i].resident=packed;
     layers[i].bins=bins;
     sample=null;
   }
   postMessage({...job,model,images,size:[W,H].map(n=>+((n*dbu).toFixed(5)))},[...images,...layers.map(l=>l.resident.buffer)]);
 }
-// Store every instance once in layout coordinates. Fixed-size blocks keep
-// temporary memory bounded while expanding very dense layers.
+const MAX_FULL_FLOATS = 160000000; // ~640 MB total GPU-resident budget (single copy, JS freed after upload)
+const MACRO_SIZE = 2.0;  // Large rails, pads, and wide buses (visible even zoomed out).
+const COARSE_SIZE = 0.45; // Medium routing; separates rails from fine standard cells.
+class TooLargeError extends Error {}
+
+// Store every instance once in layout coordinates, split into THREE globally
+// contiguous tiers [all macro | all mid | all fine] so adjacent spatial bins
+// coalesce into minimal WebGL2 draw calls and sub-pixel tiers are skipped with
+// zero wasted vertex shader invocations during zooming.
 class GeometryIndex {
-  constructor() {
+  constructor(maxFloats = MAX_FULL_FLOATS, minSize = 0) {
     this.canvas={width:model.width,height:model.height};
     this.groups=new Map();
     this.points=[];
+    this.maxFloats=maxFloats;
+    this.minSize=minSize;
+    this.totalFloats=0;
   }
   bucket(x,y,r,t) {
     const key=Math.floor(x/24)+64*Math.floor(y/24);
     let group=this.groups.get(key);
     if(!group) {
-      group={box:empty(),blocks:[],used:0,paths:[]};
+      group={box:empty(),macro:[],macroUsed:0,coarse:[],coarseUsed:0,fine:[],fineUsed:0,paths:[]};
       this.groups.set(key,group);
     }
     include(group.box,x,y,r,t);
     return group;
   }
   fillRect(x,y,w,h) {
-    const l=Math.min(x,x+w), b=Math.min(y,y+h);
-    w=Math.abs(w); h=Math.abs(h);
-    const group=this.bucket(l,b,l+w,b+h);
-    let block=group.blocks.at(-1);
-    if(!block || group.used===block.length) {
+    const aw = w < 0 ? -w : w;
+    const ah = h < 0 ? -h : h;
+    if (this.minSize && aw < this.minSize && ah < this.minSize) return;
+    this.totalFloats += 4;
+    if (this.totalFloats > this.maxFloats) throw new TooLargeError();
+    const l = w < 0 ? x + w : x;
+    const b = h < 0 ? y + h : y;
+    const group=this.bucket(l,b,l+aw,b+ah);
+    const maxDim = aw > ah ? aw : ah;
+    let list, usedKey;
+    if (maxDim >= MACRO_SIZE) { list = group.macro; usedKey = 'macroUsed'; }
+    else if (maxDim >= COARSE_SIZE) { list = group.coarse; usedKey = 'coarseUsed'; }
+    else { list = group.fine; usedKey = 'fineUsed'; }
+    let block=list.at(-1);
+    if(!block || group[usedKey]===block.length) {
       block=new Float32Array(block?Math.min(16384,block.length*2):128);
-      group.blocks.push(block);
-      group.used=0;
+      list.push(block);
+      group[usedKey]=0;
     }
-    block[group.used++]=l;
-    block[group.used++]=b;
-    block[group.used++]=w;
-    block[group.used++]=h;
+    let u = group[usedKey];
+    block[u++]=l;
+    block[u++]=b;
+    block[u++]=aw;
+    block[u++]=ah;
+    group[usedKey]=u;
   }
   beginPath() { this.points.length=0; this.bounds=empty(); }
   moveTo(x,y) { this.points.push(x,y); include(this.bounds,x,y); }
@@ -311,47 +547,130 @@ class GeometryIndex {
   stroke() { this.fill(this.lineWidth); }
   fill(width=0) {
     const [l,b,r,t]=this.bounds;
+    if (this.minSize && (r - l + width * 2) < this.minSize && (t - b + width * 2) < this.minSize) return;
+    const add = 3 + this.points.length;
+    this.totalFloats += add;
+    if (this.totalFloats > this.maxFloats) throw new TooLargeError();
     const group=this.bucket(l-width,b-width,r+width,t+width);
     group.paths.push(this.points.length,width,this.lineCap==='round'?1:this.lineCap==='square'?2:0);
     for(const n of this.points) group.paths.push(n);
   }
   pack() {
-    let count=0;
-    for(const group of this.groups.values()) {
-      group.blocks.forEach((a,i)=>count+=i===group.blocks.length-1?group.used:a.length);
+    let macroCount=0, coarseCount=0, fineCount=0;
+    const entries=[...this.groups.entries()].sort((a,b)=>a[0]-b[0]);
+    for(const [,group] of entries) {
+      group.macro.forEach((a,i)=>macroCount+=i===group.macro.length-1?group.macroUsed:a.length);
+      group.coarse.forEach((a,i)=>coarseCount+=i===group.coarse.length-1?group.coarseUsed:a.length);
+      group.fine.forEach((a,i)=>fineCount+=i===group.fine.length-1?group.fineUsed:a.length);
     }
+    const count = macroCount + coarseCount + fineCount;
     const rects=new Float32Array(count), bins=[], transfer=[rects.buffer];
-    let offset=0;
-    for(const group of this.groups.values()) {
-      const start=offset;
-      group.blocks.forEach((a,i)=>{
-        const slice=i===group.blocks.length-1?a.subarray(0,group.used):a;
-        rects.set(slice,offset);
-        offset+=slice.length;
+    let mOff = 0, cOff = macroCount, fOff = macroCount + coarseCount;
+    for(const [,group] of entries) {
+      const ms = mOff;
+      group.macro.forEach((a,i)=>{
+        const slice=i===group.macro.length-1?a.subarray(0,group.macroUsed):a;
+        rects.set(slice,mOff);
+        mOff+=slice.length;
       });
+      const me = mOff;
+      const cs = cOff;
+      group.coarse.forEach((a,i)=>{
+        const slice=i===group.coarse.length-1?a.subarray(0,group.coarseUsed):a;
+        rects.set(slice,cOff);
+        cOff+=slice.length;
+      });
+      const ce = cOff;
+      const fs = fOff;
+      group.fine.forEach((a,i)=>{
+        const slice=i===group.fine.length-1?a.subarray(0,group.fineUsed):a;
+        rects.set(slice,fOff);
+        fOff+=slice.length;
+      });
+      const fe = fOff;
+      group.macro = null;
+      group.coarse = null;
+      group.fine = null;
       const paths=group.paths.length?Float32Array.from(group.paths):null;
+      group.paths = null;
       if(paths) transfer.push(paths.buffer);
-      bins.push({box:group.box,start,end:offset,paths});
+      bins.push({box:group.box,ms,me,cs,ce,fs,fe,paths});
     }
-    return {geometry:{rects,bins},transfer};
+    this.groups.clear();
+    return {
+      geometry:{rects,bins,minSize:this.minSize,macroEnd:macroCount,coarseEnd:macroCount+coarseCount,fineEnd:count,tiered:true},
+      transfer,
+      floats:this.totalFloats
+    };
   }
 }
 
-function prepareFull() {
-  const [x,y]=model.origin, u=model.unit;
-  for(const layer of model.layers) {
-    const index=new GeometryIndex();
-    paint(index,root,layer.pair,u,0,0,-u,-x*u,y*u,null);
-    const {geometry,transfer}=index.pack();
-    postMessage({geometry},transfer);
+function packLayerAdaptive(pair, origin, u, layerBudget) {
+  const [x, y] = origin;
+  // Try lossless first, then smoothly widen minSize only if this single layer
+  // exceeds its GPU share so the entire chip ALWAYS stays resident with zero patch delay.
+  for (const minSize of [0, 0.25, 0.6, 1.25, 2.5, 5, 10]) {
+    const index = new GeometryIndex(layerBudget, minSize);
+    try {
+      paint(index, root, pair, u, 0, 0, -u, -x * u, y * u, null);
+      return index.pack();
+    } catch (error) {
+      index.groups.clear();
+      if (!(error instanceof TooLargeError)) throw error;
+    }
   }
-  postMessage({complete:true});
+  return { geometry: { rects: new Float32Array(0), bins: [], minSize: 10 }, transfer: [], floats: 0 };
+}
+
+function prepareIndices(indices) {
+  const u = model.unit;
+  let remaining = MAX_FULL_FLOATS;
+  let anyLossy = false;
+  for (let k = 0; k < indices.length; k++) {
+    const idx = indices[k];
+    const left = Math.max(1, indices.length - k);
+    const layerBudget = Math.max(4000000, Math.floor(remaining / left));
+    const { geometry, transfer, floats } = packLayerAdaptive(model.layers[idx].pair, model.origin, u, layerBudget);
+    remaining = Math.max(4000000, remaining - floats);
+    if (geometry.minSize > 0) anyLossy = true;
+    postMessage({ geometry, layerIndex: idx }, transfer);
+  }
+  postMessage({ complete: true, anyLossy });
+}
+
+function prepareFull(visibleIndices) {
+  const indices = visibleIndices?.length
+    ? visibleIndices
+    : model.layers.map((_, i) => i);
+  prepareIndices(indices);
+}
+
+async function ensureParsed(file, meta) {
+  if (root && model) return;
+  await parse(file);
+  root = cells.get(meta.cell);
+  if (!root) throw Error('Top cell not found in worker.');
+  measure(root);
+  model = {
+    origin: meta.origin,
+    unit: meta.unit,
+    width: meta.width,
+    height: meta.height,
+    layers: meta.pairs.map(pair => ({ pair })),
+  };
+}
+
+async function prepareAssigned(file, meta, indices) {
+  await ensureParsed(file, meta);
+  prepareIndices(indices);
 }
 
 onmessage=async ({data:request})=>{
   try {
-    if(request.full) return prepareFull();
+    if(request.prepareLayers) return await prepareAssigned(request.file, request.modelMeta, request.prepareLayers);
+    if(request.full) return prepareFull(request.visibleIndices);
     if(request.windows) {
+      if (request.modelMeta && request.file) await ensureParsed(request.file, request.modelMeta);
       const results=request.windows.map(row=>render(row,request.detail));
       postMessage({results},results.flatMap(r=>[r.image,r.mesh.buffer]));
     } else await build(request.file,request.options);

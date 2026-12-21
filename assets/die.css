@@ -13,6 +13,8 @@
   color: #263832;
   font: 12px/1.4 "IBM Plex Mono", Consolas, monospace;
   user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
 }
 .die img {
   position: absolute;
@@ -30,6 +32,7 @@
   height: 100%;
   touch-action: none;
   cursor: grab;
+  -webkit-tap-highlight-color: transparent;
 }
 .die canvas:active { cursor: grabbing; }
 .die canvas:focus-visible { outline: 2px solid #317662; outline-offset: -2px; }
@@ -164,20 +167,29 @@ body:has(#expanded-die[open]) { overflow: hidden; }
 @media (pointer: coarse) {
   .die-help span:first-child { display: none; }
   .die-help span + span { display: inline; }
+  .die button { width: 40px; height: 40px; }
+  .die-zoom button { width: 42px; height: 40px; }
+  .die .die-picker { height: 36px; padding: 0 12px; }
+  .die-layers > div { height: 40px; }
+  .die-layers input { width: 18px; height: 18px; margin: 0 10px; }
+  .die-settings { height: 36px; }
+  .die-settings .theme-switch { width: 36px; height: 36px; }
+  .die-custom [data-action="dismiss"] { width: 34px; height: 34px; }
+  .die-palettes button, .die-custom [data-action="defaults"] { height: 36px; }
 }
 @media (max-width: 760px) {
   .die-help { display: none; }
-  .die-tools, .die-zoom { right: 8px; }
-  .die-tools { top: 8px; }
-  .die-settings { right: 222px; top: 8px; }
-  .die-zoom { bottom: 8px; }
-  .die-scale, .die figcaption { left: 8px; }
-  .die-scale { bottom: 10px; }
-  .die figcaption { top: 12px; }
+  .die-tools, .die-zoom { right: max(8px, env(safe-area-inset-right)); }
+  .die-tools { top: max(8px, env(safe-area-inset-top)); }
+  .die-settings { right: 222px; top: max(8px, env(safe-area-inset-top)); }
+  .die-zoom { bottom: max(8px, env(safe-area-inset-bottom)); }
+  .die-scale, .die figcaption { left: max(8px, env(safe-area-inset-left)); }
+  .die-scale { bottom: max(10px, env(safe-area-inset-bottom)); }
+  .die figcaption { top: max(12px, env(safe-area-inset-top)); }
 }
 
 @media (max-width: 480px) and (pointer: coarse) {
-  .die-help { display: flex; bottom: 49px; font-size: 11px; }
+  .die-help { display: flex; bottom: max(54px, calc(env(safe-area-inset-bottom) + 50px)); font-size: 11px; }
   .die.exploded .die-help { display: none; }
 }
 @media (max-width: 380px) {
@@ -268,20 +280,21 @@ body:has(#expanded-die[open]) { overflow: hidden; }
 .die-layers.open > div { flex-shrink: 0; }
 
 @container (max-width: 710px) {
-  .die .die-picker { display: block; top: 49px; right: 8px; }
+  .die .die-picker { display: block; top: 52px; right: max(8px, env(safe-area-inset-right)); }
   .die .die-layers:not(.open) { display: none; }
   .die .die-layers.open, .die.overhead .die-layers.open {
-    top: 80px;
+    top: 90px;
     bottom: auto;
     left: auto;
-    right: 8px;
-    max-height: calc(100% - 90px);
+    right: max(8px, env(safe-area-inset-right));
+    max-height: calc(100% - 102px);
     overflow-y: auto;
+    touch-action: pan-y;
     justify-content: flex-start;
     z-index: 1;
   }
-  .die-tools { top: 8px; right: 8px; }
-  .die-settings { left: 8px; top: 49px; right: auto; gap: 6px; height: 28px; }
+  .die-tools { top: max(8px, env(safe-area-inset-top)); right: max(8px, env(safe-area-inset-right)); }
+  .die-settings { left: max(8px, env(safe-area-inset-left)); top: 52px; right: auto; gap: 6px; height: 28px; }
   .die-settings .theme-switch { width: 28px; height: 28px; }
   .die-brightness { padding-left: 6px; gap: 4px; }
   .die-brightness input { width: 66px; }
@@ -291,7 +304,7 @@ body:has(#expanded-die[open]) { overflow: hidden; }
 @container (max-width: 390px) {
   .die figcaption { font-size: 10px; padding: 4px 0; }
   .die figcaption svg { display: none; }
-  .die-tools button { width: 30px; }
+  .die-tools button { width: 32px; }
 }
 
 @container (max-width: 510px) or (710px < width < 820px) {
@@ -446,7 +459,8 @@ body:has(#expanded-die[open]) { overflow: hidden; }
 body {margin: 0;}
 #gds .die {height: 100vh; height: 100dvh; margin: 0;}
 .die figcaption {max-width: 21%; white-space: nowrap; overflow: hidden;}
-.die-layers {overflow-y: auto; justify-content: safe center;}
+.die-layers {overflow-y: auto; touch-action: pan-y; justify-content: safe center;}
+#die-options {touch-action: pan-y;}
 .die-layers > div {min-height: 26px;}
 .die-layers button {min-width: 0; white-space: nowrap; overflow: hidden;}
 .die-layers button::before {flex-shrink: 0;}
