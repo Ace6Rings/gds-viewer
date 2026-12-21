@@ -2,6 +2,7 @@
 const cells = new Map(), referenced = new Set(), warnings = new Set();
 const LIMITS = {
   maxDecompressedBytes: 512 * 1024 * 1024,
+  maxWasmBytes: 640 * 1024 * 1024,
   maxRecords: 20000000,
   maxHierarchyDepth: 128,
   maxArrayInstances: 1000000,
@@ -9,6 +10,20 @@ const LIMITS = {
   maxTraversalVisits: 2000000,
   maxRenderShapes: 10000000,
   maxExpandedWarning: 10000000,
+};
+const SUPPORTED_PATHTYPES = new Set([0, 1, 2]);
+const PATH_MITER_LIMIT = 2;
+const LIB_PRE_NAME_RECORDS = new Set([51, 52, 53]); // LIBDIRSIZE, SRFNAME, LIBSECUR
+const LIB_HEADER_OPTIONAL_RECORDS = new Set([31, 32, 35, 36, 37, 38, 39]); // REFLIBS..ENDMASKS
+const PARSER_STATE = {
+  START: 0,
+  EXPECT_BGNLIB: 1,
+  EXPECT_LIBNAME: 2,
+  LIB_HEADER: 3,
+  LIB_BODY: 4,
+  EXPECT_STRNAME: 5,
+  STRUCT_BODY: 6,
+  ELEMENT: 7,
 };
 const EXPECTED_DATA_TYPES = new Map([
   [0, 2],   // HEADER
@@ -46,6 +61,8 @@ const EXPECTED_DATA_TYPES = new Map([
   [45, 0],  // BOX
   [46, 2],  // BOXTYPE
   [47, 3],  // PLEX
+  [48, 3],  // BGNEXTN
+  [49, 3],  // ENDEXTN
 ]);
 const ZERO_DATA_TYPES = new Set([4, 7, 8, 9, 10, 11, 12, 17, 20, 21, 45]);
 function createBudget(customLimits) {
@@ -107,18 +124,27 @@ function real(p) {
   return (head&128?-1:1)*mantissa*16**((head&127)-78);
 }
 const int = p => data.getInt32(p,true);
-function growMemory(memory, neededBytes) {
+function growMemory(memory, neededBytes, maxBytes = LIMITS.maxWasmBytes) {
+  if (neededBytes > maxBytes) {
+    throw Error('WebAssembly memory request exceeds the ' + Math.round(maxBytes / 1048576) + ' MiB ceiling.');
+  }
   const curBytes = memory.buffer.byteLength;
   const extra = neededBytes - curBytes;
   if (extra <= 0) return;
   const minPages = Math.ceil(extra / 65536);
   const curPages = curBytes >>> 16;
-  // Grow exponentially while capping single jumps at 256 MiB to avoid over-allocating.
+  const maxPages = Math.floor(maxBytes / 65536);
+  const headroom = maxPages - curPages;
+  if (minPages > headroom) {
+    throw Error('WebAssembly memory request exceeds the ' + Math.round(maxBytes / 1048576) + ' MiB ceiling.');
+  }
+  // Grow exponentially while capping single jumps at 256 MiB and never exceeding maxPages.
   const doublePages = Math.min(Math.max(curPages, 256), 4096);
+  const targetPages = Math.min(headroom, Math.max(minPages, doublePages));
   try {
-    memory.grow(Math.max(minPages, doublePages));
+    memory.grow(targetPages);
   } catch {
-    memory.grow(Math.max(64, minPages));
+    memory.grow(Math.min(headroom, Math.max(minPages, 64)));
   }
 }
 function pushShape(bin, start, end, width, cap) {
@@ -196,7 +222,7 @@ async function parse(file, customLimits) {
   }
   // Pre-size WASM linear memory once for uncompressed GDSII files.
   if (!gzip && file.size > 0) {
-    growMemory(memory, file.size);
+    growMemory(memory, file.size, lim.maxWasmBytes);
   }
   const stream=gzip ? file.stream().pipeThrough(new DecompressionStream('gzip')) : file.stream();
   let length=0;
@@ -206,7 +232,7 @@ async function parse(file, customLimits) {
       throw Error('Decompressed GDSII data exceeds the ' + Math.round(lim.maxDecompressedBytes / 1048576) + ' MiB limit.');
     }
     if (length + chunk.length > memory.buffer.byteLength) {
-      growMemory(memory, length + chunk.length);
+      growMemory(memory, length + chunk.length, lim.maxWasmBytes);
       bytes = new Uint8Array(memory.buffer);
     }
     bytes.set(chunk, length);
@@ -219,7 +245,7 @@ async function parse(file, customLimits) {
   let sname = '', cols = 1, rows = 1, start = 0, end = 0, xyBox = null;
   let hasXY = false, hasLayer = false, hasDatatype = false, hasSname = false, hasColrow = false;
   let recordCount = 0;
-  let inLibrary = false;
+  let state = PARSER_STATE.START;
   function resetElement() {
     kind = 0;
     width = 0;
@@ -255,19 +281,39 @@ async function parse(file, customLimits) {
     if (ZERO_DATA_TYPES.has(type) && n !== 4) {
       throw Error('Invalid non-empty payload for GDSII record ' + type + '.');
     }
-    if (!p) {
+    if (state === PARSER_STATE.START) {
+      if (type !== 0) throw Error('GDSII file must start with HEADER.');
       expectLen(n, 6, 'HEADER');
-      inLibrary = true;
+      state = PARSER_STATE.EXPECT_BGNLIB;
+      p += n;
+      continue;
+    }
+    if (type === 0) throw Error('Duplicate HEADER record.');
+    if (state === PARSER_STATE.EXPECT_BGNLIB && type !== 1) {
+      throw Error('Expected BGNLIB record after HEADER.');
+    }
+    if (state === PARSER_STATE.EXPECT_LIBNAME && type !== 2 && !LIB_PRE_NAME_RECORDS.has(type)) {
+      throw Error('Expected LIBNAME record in GDSII library header.');
+    }
+    if (state === PARSER_STATE.LIB_HEADER && type !== 3 && !LIB_HEADER_OPTIONAL_RECORDS.has(type)) {
+      throw Error('Expected UNITS record before structure definitions.');
+    }
+    if (state === PARSER_STATE.EXPECT_STRNAME && type !== 6) {
+      throw Error('Expected STRNAME record immediately after BGNSTR.');
     }
     switch(type) {
       case 1: // BGNLIB
+        if (state !== PARSER_STATE.EXPECT_BGNLIB) throw Error('Unexpected or duplicate BGNLIB record.');
         expectLen(n, 28, 'BGNLIB');
+        state = PARSER_STATE.EXPECT_LIBNAME;
         break;
       case 2: // LIBNAME
-        if (cell || kind) throw Error('Unexpected LIBNAME inside structure.');
+        if (state !== PARSER_STATE.EXPECT_LIBNAME) throw Error('Unexpected or duplicate LIBNAME record.');
         if (n <= 4) throw Error('Empty library name in GDSII record.');
+        state = PARSER_STATE.LIB_HEADER;
         break;
       case 3: { // UNITS
+        if (state !== PARSER_STATE.LIB_HEADER) throw Error('Unexpected or duplicate UNITS record.');
         expectLen(n, 20, 'UNITS');
         const userUnits = real(a);
         const metersPerDbu = real(a+8);
@@ -275,19 +321,24 @@ async function parse(file, customLimits) {
           throw Error('Invalid GDSII database units.');
         }
         dbu = metersPerDbu * 1e6;
+        state = PARSER_STATE.LIB_BODY;
         break;
       }
       case 4: // ENDLIB
-        if (cell) throw Error('Unclosed structure before ENDLIB.');
-        if (kind) throw Error('Unclosed element before ENDLIB.');
-        if (!inLibrary || !(dbu > 0)) throw Error('Incomplete GDSII library header or units.');
+        if (state !== PARSER_STATE.LIB_BODY) {
+          if (cell) throw Error('Unclosed structure before ENDLIB.');
+          if (kind) throw Error('Unclosed element before ENDLIB.');
+          throw Error('Incomplete GDSII library header or units before ENDLIB.');
+        }
+        if (!(dbu > 0)) throw Error('Incomplete GDSII library header or units.');
         return;
       case 5: // BGNSTR
-        if (cell) throw Error('Nested structure definition is not allowed.');
+        if (state !== PARSER_STATE.LIB_BODY) throw Error('Unexpected BGNSTR record.');
         if (n < 28) throw Error('Invalid BGNSTR record length.');
+        state = PARSER_STATE.EXPECT_STRNAME;
         break;
       case 6: { // STRNAME
-        if (kind) throw Error('Unexpected STRNAME inside element.');
+        if (state !== PARSER_STATE.EXPECT_STRNAME) throw Error('Unexpected STRNAME record.');
         if (n <= 4) throw Error('Empty cell name in GDSII record.');
         const strName = decoder.decode(new Uint8Array(memory.buffer,a,n-4)).replace(/\0+$/,'');
         if (!strName) throw Error('Empty cell name in GDSII record.');
@@ -300,8 +351,10 @@ async function parse(file, customLimits) {
           coreBounds: new Map(),
           absHalf: new Map(),
           absSquare: new Map(),
+          absFactor: new Map(),
           absAll: 0,
           absSquareAll: false,
+          absFactorAll: 1,
           coreAllBounds: empty(),
           allBounds: empty(),
           refsGrid: null,
@@ -310,6 +363,7 @@ async function parse(file, customLimits) {
           instanceCount: 1,
         };
         cells.set(strName, cell);
+        state = PARSER_STATE.STRUCT_BODY;
         break;
       }
       case 18: // SNAME
@@ -322,18 +376,24 @@ async function parse(file, customLimits) {
         hasSname = true;
         break;
       case 7: // ENDSTR
-        if (!cell) throw Error('Unexpected ENDSTR outside structure.');
-        if (kind) throw Error('Unclosed element before ENDSTR.');
+        if (state !== PARSER_STATE.STRUCT_BODY) {
+          if (kind) throw Error('Unclosed element before ENDSTR.');
+          throw Error('Unexpected ENDSTR outside structure.');
+        }
         cell = null;
+        state = PARSER_STATE.LIB_BODY;
         break;
       case 8: case 9: case 10: case 11: case 12: case 20: case 21: case 45:
-        if (!cell) throw Error('Element record outside structure.');
-        if (kind) throw Error('Nested element record before ENDEL.');
+        if (state !== PARSER_STATE.STRUCT_BODY) {
+          if (kind) throw Error('Nested element record before ENDEL.');
+          throw Error('Element record outside structure.');
+        }
         if (++cell.elementCount > lim.maxElementsPerCell) {
           throw Error('Cell "' + cell.name + '" exceeds maximum element count (' + lim.maxElementsPerCell + ').');
         }
         resetElement();
         kind = type;
+        state = PARSER_STATE.ELEMENT;
         break;
       case 13:
         if (!kind) throw Error('Unexpected LAYER record outside element.');
@@ -393,7 +453,11 @@ async function parse(file, customLimits) {
         if (kind !== 9 && kind !== 12) throw Error('Unexpected PATHTYPE outside PATH or TEXT element.');
         expectLen(n, 6, 'PATHTYPE');
         cap=data.getUint16(a);
-        if (cap === 4) warnings.add('Custom path extension (PATHTYPE 4) is rendered with butt caps.');
+        if (cap === 4) {
+          warnings.add('Custom path extension (PATHTYPE 4) is rendered with butt caps.');
+        } else if (!SUPPORTED_PATHTYPES.has(cap)) {
+          warnings.add('Unsupported PATHTYPE (' + cap + ') is rendered with butt caps.');
+        }
         break;
       case 16: // XY
         if (!kind) throw Error('Unexpected XY record outside element.');
@@ -433,34 +497,43 @@ async function parse(file, customLimits) {
           const key=layer+'/'+datatype;
           let group=cell.groups.get(key);
           if(!group) {
-            group={box:empty(),coreBox:empty(),bins:new Map(),grid:null,maxAbsHalfWidth:0,hasAbsSquareCap:false};
+            group={box:empty(),coreBox:empty(),bins:new Map(),grid:null,maxAbsHalfWidth:0,hasAbsSquareCap:false,maxAbsPadFactor:1};
             cell.groups.set(key,group);
           }
           const [l,b,r,t]=xyBox, absW=Math.abs(width), pad=absW/2;
           const isAbsWidth = kind===9 && width < 0;
-          const pathtype = cap & 3;
-          // Square caps (PATHTYPE 2) extend pad along the segment direction, so
-          // rotated segments can protrude up to pad * sqrt(2) along X/Y.
-          const padBound = kind===9 && pathtype === 2 ? pad * Math.SQRT2 : pad;
+          const pathtype = SUPPORTED_PATHTYPES.has(cap) ? cap : 0;
+          const hasJoin = kind===9 && (end - start) > 16;
+          // Square caps (PATHTYPE 2) protrude up to sqrt(2) * halfWidth under rotation;
+          // miter joins on multi-segment butt/square paths are clamped to PATH_MITER_LIMIT.
+          let padFactor = 1;
+          if (kind===9 && pathtype !== 1) {
+            if (pathtype === 2) padFactor = Math.SQRT2;
+            if (hasJoin && PATH_MITER_LIMIT > padFactor) padFactor = PATH_MITER_LIMIT;
+          }
+          const padBound = pad * padFactor;
           const relPad = isAbsWidth ? 0 : padBound;
           if (isAbsWidth && pad > group.maxAbsHalfWidth) group.maxAbsHalfWidth = pad;
           if (isAbsWidth && pathtype === 2) group.hasAbsSquareCap = true;
+          if (isAbsWidth && padFactor > group.maxAbsPadFactor) group.maxAbsPadFactor = padFactor;
           include(group.coreBox,l-relPad,b-relPad,r+relPad,t+relPad);
           include(group.box,l-padBound,b-padBound,r+padBound,t+padBound);
           // Group nearby records so a zoom only revisits intersecting bins.
-          // Keep each shape once, including wires that span several bins.
+          // Use tuple string keys so extreme/negative coordinates never collide.
           const span=Math.max(1,Math.round(64/dbu));
-          const id=Math.floor(l/span)*4294967296+Math.floor(b/span);
+          const id=Math.floor(l/span)+','+Math.floor(b/span);
           let bin=group.bins.get(id);
-          if(!bin) group.bins.set(id,bin={box:empty(),shapes:new Uint32Array(64),used:0,maxAbsHalfWidth:0,hasAbsSquareCap:false});
+          if(!bin) group.bins.set(id,bin={box:empty(),shapes:new Uint32Array(64),used:0,maxAbsHalfWidth:0,hasAbsSquareCap:false,maxAbsPadFactor:1});
           include(bin.box,l-padBound,b-padBound,r+padBound,t+padBound);
           if (isAbsWidth && pad > bin.maxAbsHalfWidth) bin.maxAbsHalfWidth = pad;
           if (isAbsWidth && pathtype === 2) bin.hasAbsSquareCap = true;
+          if (isAbsWidth && padFactor > bin.maxAbsPadFactor) bin.maxAbsPadFactor = padFactor;
           // Pack absWidth flag in bit 2 of cap so Uint32Array stays compact.
           const packedCap = kind===9 ? (pathtype | (isAbsWidth ? 4 : 0)) : 0;
           pushShape(bin,start,end,kind===9?absW:0,packedCap);
         }
         resetElement();
+        state = PARSER_STATE.STRUCT_BODY;
         break;
     }
     p+=n;
@@ -489,6 +562,10 @@ function measure(cell, depth = 0, maxDepth = LIMITS.maxHierarchyDepth) {
     if (g.hasAbsSquareCap) {
       cell.absSquare.set(key, true);
       cell.absSquareAll = true;
+    }
+    if (g.maxAbsPadFactor > 1) {
+      cell.absFactor.set(key, Math.max(cell.absFactor.get(key) || 1, g.maxAbsPadFactor));
+      if (g.maxAbsPadFactor > cell.absFactorAll) cell.absFactorAll = g.maxAbsPadFactor;
     }
     // Trim oversized trailing capacity and build a coarse spatial index for dense groups.
     const bins = [...g.bins.values()];
@@ -529,23 +606,28 @@ function measure(cell, depth = 0, maxDepth = LIMITS.maxHierarchyDepth) {
     for(const [key,sq] of child.absSquare) {
       if (sq) cell.absSquare.set(key, true);
     }
+    for(const [key,factor] of child.absFactor) {
+      if (factor > (cell.absFactor.get(key) || 1)) cell.absFactor.set(key, factor);
+    }
     if (child.absAll > cell.absAll) cell.absAll = child.absAll;
     if (child.absSquareAll) cell.absSquareAll = true;
+    if (child.absFactorAll > cell.absFactorAll) cell.absFactorAll = child.absFactorAll;
     ref.absAll = child.absAll;
     ref.absSquareAll = child.absSquareAll;
+    ref.absFactorAll = child.absFactorAll;
     if (child.coreAllBounds[0] <= child.coreAllBounds[2]) {
       const rawWorld = refWorldBox(ref, child.coreAllBounds);
-      const pad = child.absAll * (child.absSquareAll ? Math.SQRT2 : 1);
+      const pad = child.absAll * (child.absFactorAll || 1);
       ref.worldBox = [rawWorld[0] - pad, rawWorld[1] - pad, rawWorld[2] + pad, rawWorld[3] + pad];
       include(cell.coreAllBounds, rawWorld[0], rawWorld[1], rawWorld[2], rawWorld[3]);
     }
   }
   for (const [key, core] of cell.coreBounds) {
-    const pad = cell.absHalf.get(key) || 0;
+    const pad = (cell.absHalf.get(key) || 0) * (cell.absFactor.get(key) || 1);
     cell.bounds.set(key, [core[0] - pad, core[1] - pad, core[2] + pad, core[3] + pad]);
   }
   if (cell.coreAllBounds[0] <= cell.coreAllBounds[2]) {
-    const pad = cell.absAll;
+    const pad = cell.absAll * (cell.absFactorAll || 1);
     cell.allBounds = [
       cell.coreAllBounds[0] - pad,
       cell.coreAllBounds[1] - pad,
@@ -571,7 +653,7 @@ function measure(cell, depth = 0, maxDepth = LIMITS.maxHierarchyDepth) {
 let sample, seen;
 function paintShapes(ctx, bin, cw, ch, ortho, a, b, c, d, e, f, rects, baseScale, budget) {
   const bx = bin.box;
-  const binPad = bin.maxAbsHalfWidth ? bin.maxAbsHalfWidth * (bin.hasAbsSquareCap ? Math.SQRT2 : 1) * baseScale : 0;
+  const binPad = bin.maxAbsHalfWidth ? bin.maxAbsHalfWidth * (bin.maxAbsPadFactor || 1) * baseScale : 0;
   if(e+Math.max(a*bx[0],a*bx[2])+Math.max(c*bx[1],c*bx[3])+binPad<0 ||
      f+Math.max(b*bx[0],b*bx[2])+Math.max(d*bx[1],d*bx[3])+binPad<0 ||
      e+Math.min(a*bx[0],a*bx[2])+Math.min(c*bx[1],c*bx[3])-binPad>cw ||
@@ -620,6 +702,8 @@ function paintShapes(ctx, bin, cw, ch, ortho, a, b, c, d, e, f, rects, baseScale
         const pathtype = capFlags & 3;
         ctx.lineWidth=width*(isAbs?baseScale:Math.hypot(a,b));
         ctx.lineCap=pathtype===1?'round':pathtype===2?'square':'butt';
+        ctx.lineJoin=pathtype===1?'round':'miter';
+        ctx.miterLimit=PATH_MITER_LIMIT;
         ctx.stroke();
       } else ctx.fill();
     }
@@ -636,7 +720,7 @@ function paintRef(ctx, ref, key, cw, ch, a, b, c, d, e, f, rects, baseScale, bud
   // Skip entire offscreen arrays in O(1) instead of testing every instance.
   // Expand array bounds using invariant absolute-width padding in pixel space.
   if(countC || countR) {
-    const absPadPx = (child.absHalf.get(key) || 0) * (child.absSquare.get(key) ? Math.SQRT2 : 1) * baseScale;
+    const absPadPx = (child.absHalf.get(key) || 0) * (child.absFactor.get(key) || 1) * baseScale;
     const sdx=ref.dx*countC, sdy=ref.dy*countC, sex=ref.ex*countR, sey=ref.ey*countR;
     const al=cb[0]*i+cb[1]*k, ar=cb[2]*i+cb[3]*k;
     const al2=cb[0]*i+cb[3]*k, ar2=cb[2]*i+cb[1]*k;
@@ -667,14 +751,14 @@ function paint(ctx,cell,key,a,b,c,d,e,f,rects,baseScale=Math.hypot(a,b),budget=c
   if(!coreBox) return budget;
   const cw=ctx.canvas.width, ch=ctx.canvas.height;
   const [l,bottom,r,t]=coreBox;
-  const absPadPx = (cell.absHalf.get(key) || 0) * (cell.absSquare.get(key) ? Math.SQRT2 : 1) * baseScale;
+  const absPadPx = (cell.absHalf.get(key) || 0) * (cell.absFactor.get(key) || 1) * baseScale;
   if(e+Math.max(a*l,a*r)+Math.max(c*bottom,c*t)+absPadPx<0 ||
      f+Math.max(b*l,b*r)+Math.max(d*bottom,d*t)+absPadPx<0 ||
      e+Math.min(a*l,a*r)+Math.min(c*bottom,c*t)-absPadPx>cw ||
      f+Math.min(b*l,b*r)+Math.min(d*bottom,d*t)-absPadPx>ch) return budget;
   const group=cell.groups.get(key);
   if(group) {
-    const groupPadPx = (group.maxAbsHalfWidth || 0) * (group.hasAbsSquareCap ? Math.SQRT2 : 1) * baseScale;
+    const groupPadPx = (group.maxAbsHalfWidth || 0) * (group.maxAbsPadFactor || 1) * baseScale;
     const ortho=Math.abs(a*b)<1e-18;
     const grid=group.grid;
     if(grid) {
@@ -701,7 +785,7 @@ function paint(ctx,cell,key,a,b,c,d,e,f,rects,baseScale=Math.hypot(a,b),budget=c
   }
   const refsGrid=cell.refsGrid;
   if(refsGrid) {
-    const refsPadPx = (cell.absAll || 0) * (cell.absSquareAll ? Math.SQRT2 : 1) * baseScale;
+    const refsPadPx = (cell.absAll || 0) * (cell.absFactorAll || 1) * baseScale;
     for(let g=0;g<refsGrid.length;g++) {
       if (budget.truncated) return budget;
       const gb=refsGrid[g].box;
@@ -901,10 +985,11 @@ class GeometryIndex {
     this.totalFloats=0;
   }
   bucket(x,y,r,t) {
-    const key=Math.floor(x/24)+64*Math.floor(y/24);
+    const bx=Math.floor(x/24), by=Math.floor(y/24);
+    const key=bx+','+by;
     let group=this.groups.get(key);
     if(!group) {
-      group={box:empty(),macro:[],macroUsed:0,coarse:[],coarseUsed:0,fine:[],fineUsed:0,paths:[]};
+      group={bx,by,box:empty(),macro:[],macroUsed:0,coarse:[],coarseUsed:0,fine:[],fineUsed:0,paths:[]};
       this.groups.set(key,group);
     }
     include(group.box,x,y,r,t);
@@ -953,7 +1038,7 @@ class GeometryIndex {
   }
   pack() {
     let macroCount=0, coarseCount=0, fineCount=0;
-    const entries=[...this.groups.entries()].sort((a,b)=>a[0]-b[0]);
+    const entries=[...this.groups.entries()].sort((a,b)=>(a[1].bx-b[1].bx)||(a[1].by-b[1].by));
     for(const [,group] of entries) {
       group.macro.forEach((a,i)=>macroCount+=i===group.macro.length-1?group.macroUsed:a.length);
       group.coarse.forEach((a,i)=>coarseCount+=i===group.coarse.length-1?group.coarseUsed:a.length);

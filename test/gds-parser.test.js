@@ -61,6 +61,8 @@ function createWorkerHarness() {
           strokeStyle: '',
           lineWidth: 0,
           lineCap: 'butt',
+          lineJoin: 'miter',
+          miterLimit: 10,
           fillRect(x, y, w, h) {
             self.calls.push({ op: 'fillRect', x, y, w, h });
           },
@@ -74,7 +76,7 @@ function createWorkerHarness() {
             self.calls.push({ op: 'lineTo', x, y });
           },
           stroke() {
-            self.calls.push({ op: 'stroke', lineWidth: this.lineWidth, lineCap: this.lineCap });
+            self.calls.push({ op: 'stroke', lineWidth: this.lineWidth, lineCap: this.lineCap, lineJoin: this.lineJoin, miterLimit: this.miterLimit });
           },
           fill() {
             self.calls.push({ op: 'fill' });
@@ -874,5 +876,193 @@ test('GDS-004: buildViewerDocument neutralizes HTML injection in cell names', ()
   assert.ok(match[0].includes('el.setAttribute(attr, val.replaceAll'));
   assert.ok(!match[0].includes('innerHTML'));
 });
+
+test('GDS-021: multi-segment PATH sets explicit lineJoin/miterLimit and propagates join bound factor', async () => {
+  const { context } = createWorkerHarness();
+  const buf = makeLib([
+    ...makeCell('ACUTE', [
+      // Butt-cap absolute-width multi-segment acute bend -> padFactor = 2 (PATH_MITER_LIMIT)
+      ...makePath(10, 0, -100, 0, [[0, 0], [200, 0], [20, 40]]),
+      // Round-cap multi-segment acute bend -> lineJoin = round, padFactor = 1
+      ...makePath(11, 0, -100, 1, [[0, 0], [200, 0], [20, 40]]),
+    ]),
+    ...makeCell('TOP', [
+      rec(10, 0),
+      rec(18, 6, str('ACUTE')),
+      rec(26, 1, u16([0])),
+      rec(27, 5, encodeGdsReal(0.5)),
+      rec(16, 3, xy([[0, 0]])),
+      rec(17, 0),
+    ]),
+  ]);
+  await vm.runInContext('parse', context)(makeFile(buf));
+  const root = vm.runInContext('cells.get("TOP")', context);
+  vm.runInContext('measure', context)(root);
+
+  assert.equal(root.absFactor.get('10/0'), 2);
+  assert.equal(root.absFactor.get('11/0') || 1, 1);
+  // Half-width 50 * factor 2 = 100 overhang beyond MAG=0.5 centerline [0..100] -> [-100..200]
+  assert.deepEqual(Array.from(root.bounds.get('10/0')), [-100, -100, 200, 120]);
+  // Round join stays at half-width 50 -> [-50..150]
+  assert.deepEqual(Array.from(root.bounds.get('11/0')), [-50, -50, 150, 70]);
+
+  // Culling viewport positioned inside miter overhang (x in [-90, -60]) must still draw the butt-cap path.
+  const canvas = new context.OffscreenCanvas(30, 80);
+  vm.runInContext('paint', context)(canvas.getContext('2d'), root, '10/0', 1, 0, 0, 1, 90, 40, null, 1);
+  const buttStrokes = canvas.calls.filter(c => c.op === 'stroke');
+  assert.equal(buttStrokes.length, 1);
+  assert.equal(buttStrokes[0].lineJoin, 'miter');
+  assert.equal(buttStrokes[0].miterLimit, 2);
+
+  const canvasRound = new context.OffscreenCanvas(200, 200);
+  vm.runInContext('paint', context)(canvasRound.getContext('2d'), root, '11/0', 1, 0, 0, 1, 50, 50, null, 1);
+  const roundStrokes = canvasRound.calls.filter(c => c.op === 'stroke');
+  assert.equal(roundStrokes.length, 1);
+  assert.equal(roundStrokes[0].lineJoin, 'round');
+});
+
+test('GDS-022: enforces strict GDSII library grammar ordering and accepts valid optional header records', async () => {
+  const invalidCases = [
+    [
+      'missing LIBNAME',
+      Buffer.concat([
+        rec(0, 2, u16([600])),
+        rec(1, 2, u16([2026, 1, 1, 0, 0, 0, 2026, 1, 1, 0, 0, 0])),
+        rec(3, 5, Buffer.concat([encodeGdsReal(0.001), encodeGdsReal(1e-9)])),
+        rec(4, 0),
+      ]),
+    ],
+    [
+      'duplicate UNITS',
+      Buffer.concat([
+        rec(0, 2, u16([600])),
+        rec(1, 2, u16([2026, 1, 1, 0, 0, 0, 2026, 1, 1, 0, 0, 0])),
+        rec(2, 6, str('TESTLIB')),
+        rec(3, 5, Buffer.concat([encodeGdsReal(0.001), encodeGdsReal(1e-9)])),
+        rec(3, 5, Buffer.concat([encodeGdsReal(0.001), encodeGdsReal(1e-9)])),
+        rec(4, 0),
+      ]),
+    ],
+    [
+      'missing UNITS before BGNSTR',
+      Buffer.concat([
+        rec(0, 2, u16([600])),
+        rec(1, 2, u16([2026, 1, 1, 0, 0, 0, 2026, 1, 1, 0, 0, 0])),
+        rec(2, 6, str('TESTLIB')),
+        ...makeCell('TOP', makeRect(1, 0, 0, 0, 10, 10)),
+        rec(4, 0),
+      ]),
+    ],
+    [
+      'duplicate BGNLIB',
+      Buffer.concat([
+        rec(0, 2, u16([600])),
+        rec(1, 2, u16([2026, 1, 1, 0, 0, 0, 2026, 1, 1, 0, 0, 0])),
+        rec(1, 2, u16([2026, 1, 1, 0, 0, 0, 2026, 1, 1, 0, 0, 0])),
+        rec(2, 6, str('TESTLIB')),
+        rec(3, 5, Buffer.concat([encodeGdsReal(0.001), encodeGdsReal(1e-9)])),
+        rec(4, 0),
+      ]),
+    ],
+    [
+      'missing STRNAME after BGNSTR',
+      makeLib([
+        rec(5, 2, u16([2026, 1, 1, 0, 0, 0, 2026, 1, 1, 0, 0, 0])),
+        rec(7, 0),
+      ]),
+    ],
+    [
+      'duplicate HEADER',
+      Buffer.concat([
+        rec(0, 2, u16([600])),
+        rec(0, 2, u16([600])),
+        rec(1, 2, u16([2026, 1, 1, 0, 0, 0, 2026, 1, 1, 0, 0, 0])),
+        rec(2, 6, str('TESTLIB')),
+        rec(3, 5, Buffer.concat([encodeGdsReal(0.001), encodeGdsReal(1e-9)])),
+        rec(4, 0),
+      ]),
+    ],
+  ];
+  for (const [label, buf] of invalidCases) {
+    const { context } = createWorkerHarness();
+    await assert.rejects(() => vm.runInContext('parse', context)(makeFile(buf)), Error, label);
+  }
+
+  // Valid optional GENERATIONS and FORMAT records between LIBNAME and UNITS must succeed.
+  const validWithOptionals = Buffer.concat([
+    rec(0, 2, u16([600])),
+    rec(1, 2, u16([2026, 1, 1, 0, 0, 0, 2026, 1, 1, 0, 0, 0])),
+    rec(2, 6, str('OPTLIB')),
+    rec(36, 2, u16([3])), // GENERATIONS
+    rec(37, 2, u16([0])), // FORMAT (GDSII Archive)
+    rec(3, 5, Buffer.concat([encodeGdsReal(0.001), encodeGdsReal(1e-9)])),
+    ...makeCell('TOP', makeRect(1, 0, 0, 0, 10, 10)),
+    rec(4, 0),
+  ]);
+  const { context } = createWorkerHarness();
+  await vm.runInContext('parse', context)(makeFile(validWithOptionals));
+  assert.ok(vm.runInContext('cells.has("TOP")', context));
+});
+
+test('GDS-023: rejects aliasing of unsupported PATHTYPE values and warns explicitly', async () => {
+  const { context } = createWorkerHarness();
+  const buf = makeLib(makeCell('TOP', [
+    ...makePath(1, 0, 20, 5, [[0, 0], [100, 0]]), // 5 must NOT alias to 1 (round)
+    ...makePath(2, 0, 20, 6, [[0, 0], [100, 0]]), // 6 must NOT alias to 2 (square)
+    ...makePath(3, 0, 20, 4, [[0, 0], [100, 0]]), // 4 warns custom extension
+  ]));
+  await vm.runInContext('parse', context)(makeFile(buf));
+  const warns = [...vm.runInContext('warnings', context)];
+  assert.ok(warns.some(w => w.includes('PATHTYPE (5)')));
+  assert.ok(warns.some(w => w.includes('PATHTYPE (6)')));
+  assert.ok(warns.some(w => w.includes('PATHTYPE 4')));
+
+  const root = vm.runInContext('cells.get("TOP")', context);
+  vm.runInContext('measure', context)(root);
+  const c1 = new context.OffscreenCanvas(200, 200);
+  const c2 = new context.OffscreenCanvas(200, 200);
+  vm.runInContext('paint', context)(c1.getContext('2d'), root, '1/0', 1, 0, 0, 1, 50, 50, null, 1);
+  vm.runInContext('paint', context)(c2.getContext('2d'), root, '2/0', 1, 0, 0, 1, 50, 50, null, 1);
+  assert.equal(c1.calls.find(c => c.op === 'stroke').lineCap, 'butt');
+  assert.equal(c2.calls.find(c => c.op === 'stroke').lineCap, 'butt');
+});
+
+test('GDS-024: spatial bin keys do not collide across extreme or negative coordinates', async () => {
+  const { context } = createWorkerHarness();
+  const buf = makeLib(makeCell('TOP', [
+    ...makeRect(1, 0, -2000000000, -2000000000, -1999999000, -1999999000),
+    ...makeRect(1, 0, -2000000000, 2000000000, -1999999000, 2000001000),
+    ...makeRect(1, 0, 2000000000, -2000000000, 2000001000, -1999999000),
+    ...makeRect(1, 0, 2000000000, 2000000000, 2000001000, 2000001000),
+  ]), { metersPerDbu: 1e-3 }); // span = Math.max(1, Math.round(64/1000)) = 1
+  await vm.runInContext('parse', context)(makeFile(buf));
+  const group = vm.runInContext('cells.get("TOP").groups.get("1/0")', context);
+  assert.equal(group.bins.size, 4);
+  for (const key of group.bins.keys()) {
+    assert.equal(typeof key, 'string');
+    assert.ok(key.includes(','));
+  }
+
+  // Verify GeometryIndex bucket keys do not collide for coordinates >= 1536
+  vm.runInContext('model = { width: 4000, height: 4000 }', context);
+  const idx = vm.runInContext('new GeometryIndex(100000, 0)', context);
+  idx.fillRect(0, 24, 10, 10);    // (0, 1)
+  idx.fillRect(1536, 0, 10, 10);  // (64, 0) -> used to collide with (0, 1) under x + 64*y
+  assert.equal(idx.groups.size, 2);
+});
+
+test('GDS-025: enforces separate WASM memory allocation ceiling independently of maxDecompressedBytes', async () => {
+  const { context } = createWorkerHarness();
+  const buf = makeLib(makeCell('TOP', makeRect(1, 0, 0, 0, 10, 10)));
+  // Initial WASM memory is 1 page (64 KiB). Setting maxWasmBytes below a needed growth
+  // while keeping maxDecompressedBytes large must fail cleanly with the WASM ceiling error.
+  const padded = makeLib(makeCell('TOP', Array.from({ length: 10 }, (_, i) => makeRect(1, 0, i * 10, 0, i * 10 + 5, 5)).flat()));
+  await assert.rejects(
+    () => vm.runInContext('parse', context)(makeFile(padded), { maxDecompressedBytes: 1024 * 1024, maxWasmBytes: 100 }),
+    /WebAssembly memory/i
+  );
+  assert.ok(buf.length > 0);
+});
+
 
 
