@@ -70,7 +70,7 @@ function enableDrop(doc) {
   function leave(){
     document.body.classList.remove('dragging');
     $('#drop').hidden=true;
-    $('#empty strong').textContent='Drop a GDS file here';
+    $('#empty strong').textContent='Drop GDS file here';
   }
   doc.addEventListener('dragover',e=>{
     e.preventDefault();
@@ -221,7 +221,6 @@ $('#demo').onclick=()=>{cancel();show('demo','AceputerV2',[1440.32,736.96])};
 if(location.protocol==='file:' && !window.offline) notice('Double-click Start Viewer.cmd in this folder to open the viewer.');
 else if(local) {
   $('#input').accept='.gds,.gdsii,.gds2,.str,.strm,.stream,.gz';
-  $('#empty small').textContent='GDSII · GDS.GZ';
 } else json('/initial').then(({demo})=>$('#demo').hidden=!demo)
   .catch(()=>notice('Open Start Viewer.cmd to run the local viewer.'));
 

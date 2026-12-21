@@ -7,6 +7,9 @@
 <meta property="og:title" content="GDS Viewer">
 <meta property="og:description" content="Interactive browser-based 3D GDSII and GDS.GZ chip layout viewer with WebAssembly coordinate decoding and layer customization.">
 <link rel="icon" href="data:,">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Open+Sans:wght@400;500;600;700&display=swap">
 <link rel="stylesheet" href="app.css">
 <script src="app.js" defer></script>
 <body class="landing">
@@ -14,7 +17,6 @@
   <h1><svg viewBox="0 0 32 32"><path d="M2 9 16 2 30 9 16 16Z" fill="currentColor"/><path d="m2 15 14 7 14-7M2 21l14 7 14-7" fill="none" stroke="currentColor" stroke-width="3"/></svg>GDS Viewer</h1>
   <div id="file"></div><small id="size"></small>
   <small id="quality" title="The canvas stays interactive while full-resolution layer textures are prepared locally."></small>
-  <small id="local"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="4" y="8" width="12" height="10" rx="2"/><path d="M6 8V6a4 4 0 0 1 8 0v2M10 12v2"/></svg>Local processing</small>
   <button id="edit" hidden>Layer map</button>
   <button class="primary" id="open"><svg viewBox="0 0 20 20"><path d="M10 13V2m-5 5 5-5 5 5M3 12v5h14v-5" stroke="currentColor" stroke-width="1.8" fill="none"/></svg>Import GDS</button>
   <input hidden id="input" type="file" accept=".gds,.gdsii,.gds2,.str,.strm,.stream,.gz,.oas,.oasis">
@@ -22,26 +24,8 @@
 <main>
   <div id="welcome">
     <button id="empty" type="button">
-      <svg viewBox="0 0 180 126" aria-hidden="true">
-        <defs>
-          <linearGradient id="silicon"><stop stop-color="#10252b"/><stop offset=".55" stop-color="#326d56"/><stop offset="1" stop-color="#222a40"/></linearGradient>
-          <linearGradient id="gold"><stop stop-color="#e7ba65"/><stop offset=".55" stop-color="#fff2b2"/><stop offset="1" stop-color="#c9924f"/></linearGradient>
-          <pattern id="grid" width="6" height="6" patternUnits="userSpaceOnUse"><path d="M0 1H6M1 0V6" stroke="#a8e9cb" stroke-width=".55" opacity=".55"/></pattern>
-          <g id="chip">
-            <path d="M12 39 90 4l78 35v5l-78 35-78-35Z" fill="#112c2a"/>
-            <path d="m12 39 78-35 78 35-78 35Z" fill="url(#silicon)" stroke="#487d6c"/>
-            <g transform="matrix(.78 .35 -.78 .35 90 4)">
-              <path d="M5 5H95V95H5Z" fill="url(#grid)" stroke="#92be98"/>
-              <path d="M8 20h26v14h18V9M8 26h20v14h30V9M92 78H65V60H43v32M92 72H71V54H37v38M10 74h12V48h55V24h15" fill="none" stroke="currentColor" stroke-width="2.2"/>
-              <path d="M12 10h11v6H12zm66 74h11v6H78zM65 11h8v19h-8zM12 80h14v9H12zM79 39h10v19H79z" fill="url(#gold)"/>
-            </g>
-          </g>
-        </defs>
-        <use href="#chip" y="40" color="#79b6b7"/><use href="#chip" y="20" color="#96e5ba"/><use href="#chip" color="#ffdc8a"/>
-      </svg>
-      <strong>Drop a GDS file here</strong>
-      <span>or <u>browse files</u></span>
-      <small>GDSII &nbsp; · &nbsp; GDS.GZ &nbsp; · &nbsp; OASIS</small>
+      <strong>Drop GDS file here</strong>
+      <span>or click to select</span>
     </button>
     <button id="demo" hidden>View sample chip <span aria-hidden="true">→</span></button>
   </div>

@@ -11,7 +11,7 @@
   border: 1px solid #d2dad7;
   background: radial-gradient(ellipse at 48% 38%, #fff, #f1f5f3);
   color: #263832;
-  font: 12px/1.4 "IBM Plex Mono", Consolas, monospace;
+  font: 12px/1.4 "Segoe UI", "Open Sans", system-ui, -apple-system, sans-serif;
   user-select: none;
   -webkit-user-select: none;
   -webkit-touch-callout: none;
@@ -122,7 +122,7 @@
   padding: 0;
   border: 0;
   border-radius: 3px;
-  font: 19px/1 Arial, sans-serif;
+  font: 19px/1 "Segoe UI", "Open Sans", system-ui, -apple-system, sans-serif;
   color: inherit;
   background: transparent;
 }
@@ -256,7 +256,7 @@ body:has(#expanded-die[open]) { overflow: hidden; }
 .die .die-picker {
   position: absolute;
   display: none;
-  right: 12px;
+  right: 16px;
   top: 56px;
   width: auto;
   padding: 0 10px;
@@ -271,7 +271,7 @@ body:has(#expanded-die[open]) { overflow: hidden; }
   top: 86px;
   bottom: auto;
   left: auto;
-  right: 12px;
+  right: 16px;
   overflow-y: auto;
   max-height: calc(100% - 100px);
   justify-content: flex-start;
@@ -345,7 +345,7 @@ body:has(#expanded-die[open]) { overflow: hidden; }
   --selected: #e1eee9;
   position: absolute;
   top: 50%;
-  right: 14px;
+  right: 16px;
   transform: translateY(-50%);
   z-index: 1;
 }
@@ -358,7 +358,7 @@ body:has(#expanded-die[open]) { overflow: hidden; }
 .die-custom [data-action="customize"], #die-options {
   background: var(--panel);
   border: 1px solid var(--line);
-  border-radius: 5px;
+  border-radius: 4px;
 }
 .die-custom [data-action="customize"] {
   display: flex;
@@ -441,7 +441,7 @@ body:has(#expanded-die[open]) { overflow: hidden; }
 .die-spacing span span { color: var(--active); }
 .die-spacing input { display: block; margin: 7px 0 0; width: 100%; accent-color: #24735b; cursor: pointer; }
 @container (max-width: 710px) {
-  .die-custom { right: 8px; }
+  .die-custom { right: max(8px, env(safe-area-inset-right)); }
   .die-custom [data-action="customize"] { width: 28px; height: 104px; font-size: 11px; }
   .die-custom:has(#die-options:not([hidden])) { top: 84px; bottom: 48px; transform: none; }
   #die-options { max-height: 100%; width: 184px; padding: 6px 9px 9px; }
