@@ -3,11 +3,15 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "dev": "node server.js",
     "start": "node server.js",
+    "test": "node --test test/gds-parser.test.js",
     "build": "node --check server.js && node --check app.js && node --check assets/local-worker.js && node --check assets/die.js && node --check assets/layout.js && node --check assets/prisms.js",
-    "lint": "node --check server.js && node --check app.js && node --check assets/local-worker.js && node --check assets/die.js && node --check assets/layout.js && node --check assets/prisms.js"
+    "lint": "node --check server.js && node --check app.js && node --check assets/local-worker.js && node --check assets/die.js && node --check assets/layout.js && node --check assets/prisms.js && node --check test/gds-parser.test.js"
   },
   "dependencies": {
     "express": "^4.21.2"

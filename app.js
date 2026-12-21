@@ -1,5 +1,10 @@
 const local = !document.body.hasAttribute('data-desktop');
 let building, activeWorker, activePool = [], cancelPool = null;
+function cancelledError(message = 'Worker request cancelled.') {
+  const err = Error(message);
+  err.cancelled = true;
+  return err;
+}
 function terminatePool() {
   for (const w of activePool) w.terminate();
   activePool = [];
@@ -38,6 +43,8 @@ function cancel(){
   ++version;
   building?.terminate();
   building=null;
+  activeWorker?.terminate();
+  activeWorker=null;
   terminatePool();
   transfer?.abort();
   stopJob(pending);
@@ -243,7 +250,7 @@ async function buildLocal(file,options,v) {
       if(job.error) return fail(job.error);
       if(job.message) return notice(job.message,true);
       building=null;
-      notice('');
+      notice(job.warnings?.length ? job.warnings.join(' · ') : '');
       job.name=file.name;
       job.sourceFile=file;
       if(job.choose) {worker.terminate();return editor(job)}
@@ -264,6 +271,13 @@ async function buildLocal(file,options,v) {
       const workerUrl = window.offline?.worker || 'assets/local-worker.js';
       let currentWorker = worker;
       let workerNeedsFile = false;
+      let nextRequestId = 1;
+      const pendingRequests = new Map();
+      function rejectPending(err) {
+        if (!pendingRequests.size) return;
+        for (const reject of pendingRequests.values()) reject(err);
+        pendingRequests.clear();
+      }
       function ensureWorker() {
         if (!currentWorker) {
           currentWorker = activeWorker = new Worker(workerUrl);
@@ -272,6 +286,7 @@ async function buildLocal(file,options,v) {
         return currentWorker;
       }
       function releaseWorker() {
+        rejectPending(cancelledError());
         if (currentWorker) {
           currentWorker.terminate();
           if (activeWorker === currentWorker) activeWorker = null;
@@ -279,16 +294,25 @@ async function buildLocal(file,options,v) {
           workerNeedsFile = true;
         }
       }
+      cancelPool = () => rejectPending(cancelledError());
       // Serialize mode changes with any viewport request still in flight.
       let tail=Promise.resolve();
       function request(payload,progress) {
         const result=tail.then(()=>new Promise((resolve,reject)=>{
+          if (v !== version) return reject(cancelledError());
+          const id = nextRequestId++;
           const w = ensureWorker();
           const msg = workerNeedsFile ? {...payload, file, modelMeta} : payload;
           const full=[];
+          function settle(fn, value) {
+            if (!pendingRequests.has(id)) return;
+            pendingRequests.delete(id);
+            fn(value);
+          }
+          pendingRequests.set(id, reject);
           w.onmessage=({data})=>{
-            if(data.error) reject(Error(data.error));
-            else if(data.tooLarge) resolve({tooLarge:true});
+            if(data.error) settle(reject, Error(data.error));
+            else if(data.tooLarge) settle(resolve, {tooLarge:true});
             else if(data.geometry) {
               workerNeedsFile = false;
               const idx = data.layerIndex ?? full.length;
@@ -297,11 +321,16 @@ async function buildLocal(file,options,v) {
               progress(doneCount, idx, data.geometry);
             } else {
               workerNeedsFile = false;
-              resolve(data.complete?full:data.results);
+              settle(resolve, data.complete?full:data.results);
             }
           };
-          w.onerror=()=>reject(Error('Browser renderer stopped.'));
-          w.postMessage(msg);
+          w.onmessageerror=()=>settle(reject, Error('Browser renderer returned invalid data.'));
+          w.onerror=()=>settle(reject, Error('Browser renderer stopped.'));
+          try {
+            w.postMessage(msg);
+          } catch (error) {
+            settle(reject, error);
+          }
         }));
         tail=result.then(()=>{},()=>{});
         return result;

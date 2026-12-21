@@ -132,15 +132,17 @@ function createPrisms() {
   gl.enable(gl.DEPTH_TEST);
   gl.enable(gl.CULL_FACE);
 
-  // Full-detail layer VBOs (single VBO per layer up to 384 MiB each, 1 GiB
-  // combined cap with LRU per-bin buffers). JS copies are freed right after upload.
+  // Full-detail layer VBOs with LRU per-bin fallback buffers. JS copies are freed right after upload.
   const fullLayerBuffers = new Map();
   let fullLayerBytes = 0;
   const buffers = new Map();
   let bytes = 0;
   let frameEpoch = 0;
-  const maxLayerBufferBytes = 384 * 1024 * 1024;
-  const maxGpuBytes = 1024 * 1024 * 1024;
+  // Adaptive GPU buffer budgets based on reported device memory (conservative
+  // defaults for integrated graphics and memory-constrained systems).
+  const deviceMemGiB = Number(typeof navigator !== 'undefined' ? navigator.deviceMemory : 0) || 4;
+  const maxLayerBufferBytes = (deviceMemGiB <= 4 ? 128 : 256) * 1024 * 1024;
+  const maxGpuBytes = (deviceMemGiB <= 4 ? 256 : 512) * 1024 * 1024;
 
   let warmedW = -1, warmedH = -1;
 
