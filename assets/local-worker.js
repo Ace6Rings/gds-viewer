@@ -33,12 +33,19 @@ const EXPECTED_DATA_TYPES = new Map([
   [19, 2],  // COLROW
   [20, 0],  // TEXTNODE
   [21, 0],  // NODE
+  [22, 2],  // TEXTTYPE
+  [23, 1],  // PRESENTATION
+  [25, 6],  // STRING
   [26, 1],  // STRANS
   [27, 5],  // MAG
   [28, 5],  // ANGLE
   [33, 2],  // PATHTYPE
+  [34, 2],  // NODETYPE
+  [43, 2],  // PROPATTR
+  [44, 6],  // PROPVALUE
   [45, 0],  // BOX
   [46, 2],  // BOXTYPE
+  [47, 3],  // PLEX
 ]);
 const ZERO_DATA_TYPES = new Set([4, 7, 8, 9, 10, 11, 12, 17, 20, 21, 45]);
 function createBudget(customLimits) {
@@ -253,6 +260,13 @@ async function parse(file, customLimits) {
       inLibrary = true;
     }
     switch(type) {
+      case 1: // BGNLIB
+        expectLen(n, 28, 'BGNLIB');
+        break;
+      case 2: // LIBNAME
+        if (cell || kind) throw Error('Unexpected LIBNAME inside structure.');
+        if (n <= 4) throw Error('Empty library name in GDSII record.');
+        break;
       case 3: { // UNITS
         expectLen(n, 20, 'UNITS');
         const userUnits = real(a);
@@ -323,18 +337,21 @@ async function parse(file, customLimits) {
         break;
       case 13:
         if (!kind) throw Error('Unexpected LAYER record outside element.');
+        if (kind === 10 || kind === 11) throw Error('Unexpected LAYER record inside reference element.');
         expectLen(n, 6, 'LAYER');
         layer = data.getUint16(a);
         hasLayer = true;
         break;
       case 14: case 46:
         if (!kind) throw Error('Unexpected DATATYPE/BOXTYPE record outside element.');
+        if (kind === 10 || kind === 11) throw Error('Unexpected DATATYPE/BOXTYPE record inside reference element.');
         expectLen(n, 6, 'DATATYPE');
         datatype = data.getUint16(a);
         hasDatatype = true;
         break;
       case 15:
         if (!kind) throw Error('Unexpected WIDTH record outside element.');
+        if (kind === 10 || kind === 11) throw Error('Unexpected WIDTH record inside reference element.');
         expectLen(n, 8, 'WIDTH');
         // Preserve signed width: negative WIDTH denotes absolute width invariant under MAG.
         width = data.getInt32(a);
@@ -349,6 +366,7 @@ async function parse(file, customLimits) {
         break;
       case 26: { // STRANS
         if (!kind) throw Error('Unexpected STRANS record outside element.');
+        if (kind !== 10 && kind !== 11 && kind !== 12) throw Error('Unexpected STRANS outside reference or text element.');
         expectLen(n, 6, 'STRANS');
         const flags=data.getUint16(a);
         flip=flags&0x8000;
@@ -358,18 +376,21 @@ async function parse(file, customLimits) {
       }
       case 27:
         if (!kind) throw Error('Unexpected MAG record outside element.');
+        if (kind !== 10 && kind !== 11 && kind !== 12) throw Error('Unexpected MAG outside reference or text element.');
         expectLen(n, 12, 'MAG');
         mag=real(a);
         if (!Number.isFinite(mag) || !(mag > 0)) throw Error('Invalid MAG value in reference.');
         break;
       case 28:
         if (!kind) throw Error('Unexpected ANGLE record outside element.');
+        if (kind !== 10 && kind !== 11 && kind !== 12) throw Error('Unexpected ANGLE outside reference or text element.');
         expectLen(n, 12, 'ANGLE');
         angle=real(a)*Math.PI/180;
         if (!Number.isFinite(angle)) throw Error('Invalid ANGLE value in reference.');
         break;
       case 33:
         if (!kind) throw Error('Unexpected PATHTYPE record outside element.');
+        if (kind !== 9 && kind !== 12) throw Error('Unexpected PATHTYPE outside PATH or TEXT element.');
         expectLen(n, 6, 'PATHTYPE');
         cap=data.getUint16(a);
         if (cap === 4) warnings.add('Custom path extension (PATHTYPE 4) is rendered with butt caps.');
@@ -418,18 +439,21 @@ async function parse(file, customLimits) {
           const [l,b,r,t]=xyBox, absW=Math.abs(width), pad=absW/2;
           const isAbsWidth = kind===9 && width < 0;
           const pathtype = cap & 3;
-          const relPad = isAbsWidth ? 0 : pad;
+          // Square caps (PATHTYPE 2) extend pad along the segment direction, so
+          // rotated segments can protrude up to pad * sqrt(2) along X/Y.
+          const padBound = kind===9 && pathtype === 2 ? pad * Math.SQRT2 : pad;
+          const relPad = isAbsWidth ? 0 : padBound;
           if (isAbsWidth && pad > group.maxAbsHalfWidth) group.maxAbsHalfWidth = pad;
           if (isAbsWidth && pathtype === 2) group.hasAbsSquareCap = true;
           include(group.coreBox,l-relPad,b-relPad,r+relPad,t+relPad);
-          include(group.box,l-pad,b-pad,r+pad,t+pad);
+          include(group.box,l-padBound,b-padBound,r+padBound,t+padBound);
           // Group nearby records so a zoom only revisits intersecting bins.
           // Keep each shape once, including wires that span several bins.
           const span=Math.max(1,Math.round(64/dbu));
           const id=Math.floor(l/span)*4294967296+Math.floor(b/span);
           let bin=group.bins.get(id);
           if(!bin) group.bins.set(id,bin={box:empty(),shapes:new Uint32Array(64),used:0,maxAbsHalfWidth:0,hasAbsSquareCap:false});
-          include(bin.box,l-pad,b-pad,r+pad,t+pad);
+          include(bin.box,l-padBound,b-padBound,r+padBound,t+padBound);
           if (isAbsWidth && pad > bin.maxAbsHalfWidth) bin.maxAbsHalfWidth = pad;
           if (isAbsWidth && pathtype === 2) bin.hasAbsSquareCap = true;
           // Pack absWidth flag in bit 2 of cap so Uint32Array stays compact.

@@ -686,3 +686,193 @@ test('coords.wasm matches documented SHA-256 and decodes negative coordinates ac
   assert.equal(view.getInt32(4, true), 7890);
 });
 
+test('GDS-017: rotated square-cap relative and absolute PATH bounds include sqrt(2) padding and survive AREF MAG < 1 culling', async () => {
+  const { context } = createWorkerHarness();
+  const buf = makeLib([
+    ...makeCell('SQ_ABS', makePath(7, 0, -100, 2, [[0, 0], [400, 0]])),
+    ...makeCell('SQ_REL', makePath(8, 0, 100, 2, [[0, 0], [400, 0]])),
+    ...makeCell('TOP', [
+      // AREF 2x1 of SQ_ABS with MAG=0.5, rotated 45 deg
+      rec(11, 0),
+      rec(18, 6, str('SQ_ABS')),
+      rec(26, 1, u16([0])),
+      rec(27, 5, encodeGdsReal(0.5)),
+      rec(28, 5, encodeGdsReal(45)),
+      rec(19, 2, u16([2, 1])),
+      rec(16, 3, xy([[0, 0], [600, 0], [0, 100]])),
+      rec(17, 0),
+      // SREF of SQ_REL rotated 45 deg
+      rec(10, 0),
+      rec(18, 6, str('SQ_REL')),
+      rec(26, 1, u16([0])),
+      rec(28, 5, encodeGdsReal(45)),
+      rec(16, 3, xy([[0, 0]])),
+      rec(17, 0),
+    ]),
+  ]);
+  await vm.runInContext('parse', context)(makeFile(buf));
+  const root = vm.runInContext('cells.get("TOP")', context);
+  vm.runInContext('measure', context)(root);
+
+  const absGroup = vm.runInContext('cells.get("SQ_ABS").groups.get("7/0")', context);
+  assert.equal(absGroup.hasAbsSquareCap, true);
+  assert.equal(root.absSquare.get('7/0'), true);
+  assert.equal(root.absHalf.get('7/0'), 50);
+
+  // Relative PATHTYPE 2 path must include sqrt(2) * half-width (50 * sqrt(2)) in coreBox
+  const relGroup = vm.runInContext('cells.get("SQ_REL").groups.get("8/0")', context);
+  const expectedPad = 50 * Math.SQRT2;
+  assert.ok(Math.abs(relGroup.coreBox[0] - -expectedPad) < 1e-9);
+  assert.ok(Math.abs(relGroup.coreBox[1] - -expectedPad) < 1e-9);
+  assert.ok(Math.abs(relGroup.coreBox[2] - (400 + expectedPad)) < 1e-9);
+  assert.ok(Math.abs(relGroup.coreBox[3] - expectedPad) < 1e-9);
+
+  // Edge culling around the overhang of the absolute-width rotated square cap
+  const canvas = new context.OffscreenCanvas(20, 40);
+  const ctx = canvas.getContext('2d');
+  vm.runInContext('paint', context)(ctx, root, '7/0', 1, 0, 0, 1, 60, 20, null, 1);
+  const strokes = canvas.calls.filter(c => c.op === 'stroke');
+  assert.ok(strokes.length >= 1);
+  assert.ok(Math.abs(strokes[0].lineWidth - 100) < 1e-9);
+  assert.equal(strokes[0].lineCap, 'square');
+});
+
+test('GDS-018: enforces maxRenderShapes truncation budget', async () => {
+  const { context } = createWorkerHarness();
+  const buf = makeLib(
+    makeCell('TOP', [
+      ...makeRect(1, 0, 0, 0, 10, 10),
+      ...makeRect(1, 0, 20, 0, 30, 10),
+      ...makeRect(1, 0, 40, 0, 50, 10),
+      ...makeRect(1, 0, 60, 0, 70, 10),
+    ])
+  );
+  await vm.runInContext('parse', context)(makeFile(buf));
+  const root = vm.runInContext('cells.get("TOP")', context);
+  vm.runInContext('measure', context)(root);
+  const canvas = new context.OffscreenCanvas(200, 100);
+  const budget = vm.runInContext('createBudget', context)({ maxTraversalVisits: 100, maxRenderShapes: 2 });
+  const res = vm.runInContext('paint', context)(canvas.getContext('2d'), root, '1/0', 1, 0, 0, 1, 0, 0, null, 1, budget);
+  assert.equal(res.truncated, true);
+  assert.equal(canvas.calls.filter(c => c.op === 'fillRect').length, 2);
+});
+
+test('GDS-019: validates BGNLIB length, extended data types, and element attribute context', async () => {
+  const invalidCases = [
+    [
+      'truncated BGNLIB record',
+      Buffer.concat([
+        rec(0, 2, u16([600])),
+        rec(1, 2, u16([2026, 1])),
+        rec(3, 5, Buffer.concat([encodeGdsReal(0.001), encodeGdsReal(1e-9)])),
+        rec(4, 0),
+      ]),
+    ],
+    [
+      'invalid TEXTTYPE data type byte',
+      makeLib(makeCell('TOP', [
+        rec(12, 0),
+        rec(13, 2, u16([1])),
+        rec(22, 3, u16([0])), // expected data type 2
+        rec(16, 3, xy([[0, 0]])),
+        rec(17, 0),
+      ])),
+    ],
+    [
+      'LAYER inside SREF',
+      makeLib([
+        ...makeCell('LEAF', makeRect(1, 0, 0, 0, 10, 10)),
+        ...makeCell('TOP', [
+          rec(10, 0),
+          rec(18, 6, str('LEAF')),
+          rec(13, 2, u16([1])),
+          rec(16, 3, xy([[0, 0]])),
+          rec(17, 0),
+        ]),
+      ]),
+    ],
+    [
+      'PATHTYPE inside BOUNDARY',
+      makeLib(makeCell('TOP', [
+        rec(8, 0),
+        rec(13, 2, u16([1])),
+        rec(14, 2, u16([0])),
+        rec(33, 2, u16([1])),
+        rec(16, 3, xy([[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]])),
+        rec(17, 0),
+      ])),
+    ],
+    [
+      'STRANS inside BOUNDARY',
+      makeLib(makeCell('TOP', [
+        rec(8, 0),
+        rec(13, 2, u16([1])),
+        rec(14, 2, u16([0])),
+        rec(26, 1, u16([0])),
+        rec(16, 3, xy([[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]])),
+        rec(17, 0),
+      ])),
+    ],
+  ];
+  for (const [label, buf] of invalidCases) {
+    const { context } = createWorkerHarness();
+    await assert.rejects(() => vm.runInContext('parse', context)(makeFile(buf)), Error, label);
+  }
+});
+
+test('prisms.js accounts for streamBytes and lazy plane static buffer initialization', () => {
+  const prismsCode = fs.readFileSync(path.join(rootDir, 'assets', 'prisms.js'), 'utf8');
+  const mockGl = {
+    VERTEX_SHADER: 1, FRAGMENT_SHADER: 2, COMPILE_STATUS: 3, LINK_STATUS: 4,
+    ARRAY_BUFFER: 5, ELEMENT_ARRAY_BUFFER: 6, STATIC_DRAW: 7, STREAM_DRAW: 8,
+    FLOAT: 9, DEPTH_TEST: 10, CULL_FACE: 11, COLOR_BUFFER_BIT: 12, DEPTH_BUFFER_BIT: 13,
+    TRIANGLES: 14, UNSIGNED_BYTE: 15, OUT_OF_MEMORY: 0x0505, NO_ERROR: 0,
+    createProgram: () => ({}), createShader: () => ({}), shaderSource() {}, compileShader() {},
+    getShaderParameter: () => true, getShaderInfoLog: () => '', attachShader() {}, deleteShader() {},
+    linkProgram() {}, getProgramParameter: () => true, getProgramInfoLog: () => '', useProgram() {},
+    getUniformLocation: () => ({}), createBuffer: () => ({}), deleteBuffer() {},
+    bindBuffer() {}, bufferData() {}, enableVertexAttribArray() {}, vertexAttribPointer() {},
+    vertexAttribDivisor() {}, enable() {}, disable() {}, viewport() {}, clear() {},
+    colorMask() {}, uniform1i() {}, uniform1f() {}, uniform2f() {}, uniform3f() {},
+    uniform3fv() {}, uniform4f() {}, uniform4fv() {}, drawElementsInstanced() {}, drawArrays() {},
+    isContextLost: () => false, getError: () => 0,
+  };
+  const canvas = { width: 100, height: 100, getContext: () => mockGl, addEventListener() {} };
+  const ctx2d = { save() {}, restore() {}, drawImage() {} };
+  const sandbox = {
+    navigator: { deviceMemory: 4 },
+    document: { createElement: () => canvas },
+    Float32Array, Uint8Array, Map, Math, Number, Error,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(prismsCode, sandbox, { filename: 'assets/prisms.js' });
+  const prisms = vm.runInContext('createPrisms()', sandbox);
+  const layer = { index: 0, thickness: 1, tint: [1, 1, 1] };
+  const view = { w: 100, h: 100, width: 100, height: 100, x: 0, y: 0, c: 1, s: 0, t: 1, u: 0, scale: 1, lightX: 0, lightY: 0, stack: [], zoom: 1, cssScale: 1, lite: false, zooming: false, solo: -1, gap: 0, occlusion: 1 };
+  const finish = { lightLeft: [1, 1, 1], lightRight: [1, 1, 1] };
+  // Draw without calling warmup() first, using occlusion=1 and a transient STREAM_DRAW batch.
+  prisms.draw(ctx2d, view, [{ layer, z: 0, data: new Float32Array(16), opacity: 1 }], finish);
+  const stats = prisms.getMemoryStats();
+  assert.equal(stats.staticBytes, 36 + 16);
+  assert.equal(stats.streamBytes, 64);
+  assert.equal(stats.totalBytes, 36 + 16 + 64);
+
+  prisms.releaseAll();
+  assert.equal(prisms.getMemoryStats().streamBytes, 0);
+});
+
+test('GDS-004: buildViewerDocument neutralizes HTML injection in cell names', () => {
+  const appCode = fs.readFileSync(path.join(rootDir, 'app.js'), 'utf8');
+  const match = appCode.match(/function buildViewerDocument[\s\S]*?\n\}/);
+  assert.ok(match, 'buildViewerDocument should exist in app.js');
+
+  // Verify no script tags are created from cellName text replacement
+  const templateHtml = fs.readFileSync(path.join(rootDir, 'assets', 'index.html'), 'utf8');
+  assert.ok(templateHtml.includes('{{TITLE}}'));
+  assert.ok(match[0].includes('DOMParser'));
+  assert.ok(match[0].includes('node.nodeValue = node.nodeValue.replaceAll'));
+  assert.ok(match[0].includes('el.setAttribute(attr, val.replaceAll'));
+  assert.ok(!match[0].includes('innerHTML'));
+});
+
+

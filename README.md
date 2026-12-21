@@ -22,10 +22,13 @@ HOST=127.0.0.1 npm start
 ## Verification scripts
 
 ```bash
-npm test      # Runs automated GDSII binary parser & validation tests (node:test)
+npm ci        # Reproducible install using committed package-lock.json
+npm test      # Runs automated GDSII binary parser, bounds, accounting & validation tests (node:test)
 npm run lint  # Syntax check across server, UI, worker, and renderer modules
 npm run build # Build/syntax check
 ```
+
+GitHub Actions (`.github/workflows/ci.yml`) runs `npm ci`, `coords.wasm` SHA-256 verification, `npm test`, `npm run lint`, and `npm run build` on Node.js 20 and 22.
 
 ## Shipped edition & known limitations
 
@@ -65,9 +68,8 @@ This repository ships the **browser-only** Express/WebAssembly edition (`server.
 
 ## Safety & integrity guarantees
 
-- **Absolute `PATH` width bounds (`GDS-017`)**: Magnification-dependent core bounds and magnification-invariant absolute half-widths are tracked and propagated separately through the entire hierarchy and spatial culling grids (including conservative `√2` padding for rotated square caps).
+- **Absolute `PATH` width bounds (`GDS-017`)**: Magnification-dependent core bounds and magnification-invariant absolute half-widths are tracked and propagated separately through the entire hierarchy and spatial culling grids (including conservative `√2` padding for rotated square caps on both absolute and relative `PATHTYPE 2` paths).
 - **Bounded traversal & allocations (`GDS-018`)**: Per-cell element limits (`maxElementsPerCell`), cumulative render traversal visit limits (`maxTraversalVisits`), and render shape limits (`maxRenderShapes`) are enforced with explicit truncation warnings.
-- **Strict record validation (`GDS-019`)**: GDSII record data-type bytes, zero-payload records, mandatory `LAYER`/`SNAME`/`COLROW`/`XY` presence, valid zero-valued attributes, and `BOUNDARY`/`BOX` polygon closure are validated explicitly.
+- **Strict record validation (`GDS-019`)**: GDSII record data-type bytes, `BGNLIB`/`LIBNAME` structure, zero-payload records, element-specific record contexts, mandatory `LAYER`/`SNAME`/`COLROW`/`XY` presence, valid zero-valued attributes, and `BOUNDARY`/`BOX` polygon closure are validated explicitly.
 - **Exact DAG depth checking (`GDS-020`)**: `measure()` memoizes maximum descendant subtree depth so shared-cell DAGs enforce the hierarchy depth limit identically regardless of traversal order.
-- **Centralized GPU buffer accounting**: `assets/prisms.js` tracks full-layer, LRU bin, resident preview, region mesh, and static index/plane buffers under a unified budget with eviction, OOM checks, and `webglcontextlost` cleanup.
-
+- **Centralized GPU buffer accounting**: `assets/prisms.js` tracks full-layer, LRU bin, resident preview, region mesh, transient streaming (`STREAM_DRAW`), and static index/plane buffers under a unified budget with eviction, OOM checks, and `webglcontextlost` cleanup.

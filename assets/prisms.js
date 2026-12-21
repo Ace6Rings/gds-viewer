@@ -144,12 +144,13 @@ function createPrisms() {
     binBytes: 0,
     residentBytes: 0,
     regionBytes: 0,
+    streamBytes: 0,
     staticBytes: indexData.byteLength,
     peakBytes: indexData.byteLength,
     evictions: 0,
     oomRejections: 0,
     totalBytes() {
-      return this.fullLayerBytes + this.binBytes + this.residentBytes + this.regionBytes + this.staticBytes;
+      return this.fullLayerBytes + this.binBytes + this.residentBytes + this.regionBytes + this.streamBytes + this.staticBytes;
     },
     recordPeak() {
       const total = this.totalBytes();
@@ -279,6 +280,10 @@ function createPrisms() {
       if (gpuAccounting.totalBytes() + data.byteLength > maxGpuBytes) {
         evictBins(data.byteLength, false);
       }
+      if (gpuAccounting.totalBytes() + data.byteLength > maxGpuBytes) {
+        evictBins(data.byteLength, true);
+      }
+      if (gpuAccounting.totalBytes() + data.byteLength > maxGpuBytes) return false;
       const buffer = uploadBufferChecked(data, gl.STATIC_DRAW);
       if (!buffer) return false;
       entry = { buffer, bytes: data.byteLength, used: frameEpoch };
@@ -303,6 +308,10 @@ function createPrisms() {
       if (gpuAccounting.totalBytes() + data.byteLength > maxGpuBytes) {
         evictBins(data.byteLength, false);
       }
+      if (gpuAccounting.totalBytes() + data.byteLength > maxGpuBytes) {
+        evictBins(data.byteLength, true);
+      }
+      if (gpuAccounting.totalBytes() + data.byteLength > maxGpuBytes) return false;
       const buffer = uploadBufferChecked(data, gl.STATIC_DRAW);
       if (!buffer) return false;
       entry = { buffer, bytes: data.byteLength };
@@ -328,6 +337,10 @@ function createPrisms() {
       if (gpuAccounting.totalBytes() + data.byteLength > maxGpuBytes) {
         evictBins(data.byteLength, false);
       }
+      if (gpuAccounting.totalBytes() + data.byteLength > maxGpuBytes) {
+        evictBins(data.byteLength, true);
+      }
+      if (gpuAccounting.totalBytes() + data.byteLength > maxGpuBytes) return false;
       const buffer = uploadBufferChecked(data, gl.STATIC_DRAW);
       if (!buffer) return false;
       entry = { buffer, bytes: data.byteLength };
@@ -356,6 +369,7 @@ function createPrisms() {
     gpuAccounting.binBytes = 0;
     gpuAccounting.residentBytes = 0;
     gpuAccounting.regionBytes = 0;
+    gpuAccounting.streamBytes = 0;
     planeW = planeH = warmedW = warmedH = -1;
   }
 
@@ -372,6 +386,9 @@ function createPrisms() {
       for (const entry of buffers.values()) gl.deleteBuffer(entry.buffer);
       buffers.clear();
       gpuAccounting.binBytes = 0;
+      gpuAccounting.streamBytes = 0;
+      gl.bindBuffer(gl.ARRAY_BUFFER, rects);
+      gl.bufferData(gl.ARRAY_BUFFER, 0, gl.STREAM_DRAW);
     } else {
       resetTrackingOnContextLoss();
     }
@@ -383,6 +400,7 @@ function createPrisms() {
       binBytes: gpuAccounting.binBytes,
       residentBytes: gpuAccounting.residentBytes,
       regionBytes: gpuAccounting.regionBytes,
+      streamBytes: gpuAccounting.streamBytes,
       staticBytes: gpuAccounting.staticBytes,
       totalBytes: gpuAccounting.totalBytes(),
       peakBytes: gpuAccounting.peakBytes,
@@ -430,6 +448,8 @@ function createPrisms() {
         planeData[2] = planeW = v.width;
         planeData[3] = planeH = v.height;
         gl.bufferData(gl.ARRAY_BUFFER, planeData, gl.STATIC_DRAW);
+        gpuAccounting.staticBytes = indexData.byteLength + planeData.byteLength;
+        gpuAccounting.recordPeak();
       }
       gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 0, 0);
       for (let i = 0; i < v.stack.length; i++) {
@@ -509,6 +529,8 @@ function createPrisms() {
         gl.bindBuffer(gl.ARRAY_BUFFER, rects);
         gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 0, 0);
         gl.bufferData(gl.ARRAY_BUFFER, data, gl.STREAM_DRAW);
+        gpuAccounting.streamBytes = data.byteLength;
+        gpuAccounting.recordPeak();
       }
       if (mesh) {
         gl.uniform1i(uniforms.polygonMesh, 1);
