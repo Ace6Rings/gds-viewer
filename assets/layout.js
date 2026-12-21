@@ -1006,7 +1006,7 @@ function createLayoutRenderer(redraw) {
       prepEpoch++;
       preparing = null;
       prewarmQueue.length = 0;
-      gpu?.releaseFull();
+      gpu?.releaseAll();
       fullReady = fullFallback = false;
       for (const layer of layers) layer.full = null;
     }

@@ -375,3 +375,314 @@ test('seeded reservoir sampling produces deterministic sequence', () => {
   const seq2 = Array.from({ length: 10 }, () => vm.runInContext('nextRand()', h2.context));
   assert.deepEqual(seq1, seq2);
 });
+
+test('GDS-017: absolute PATH width bounds stay invariant under MAG < 1, MAG > 1, nested refs, and edge culling', async () => {
+  const { context } = createWorkerHarness();
+  const buf = makeLib([
+    ...makeCell('WIRE', [
+      // Centerline (0,0) -> (500,0), absolute width 100 (half-width 50)
+      ...makePath(5, 0, -100, 0, [[0, 0], [500, 0]]),
+    ]),
+    ...makeCell('MID', [
+      rec(10, 0),
+      rec(18, 6, str('WIRE')),
+      rec(26, 1, u16([0])),
+      rec(27, 5, encodeGdsReal(0.5)),
+      rec(16, 3, xy([[0, 0]])),
+      rec(17, 0),
+    ]),
+    ...makeCell('TOP_HALF', [
+      rec(10, 0),
+      rec(18, 6, str('MID')),
+      rec(26, 1, u16([0])),
+      rec(27, 5, encodeGdsReal(0.5)), // cumulative MAG = 0.25 -> centerline [0..125], abs half-width MUST stay 50!
+      rec(16, 3, xy([[0, 0]])),
+      rec(17, 0),
+    ]),
+    ...makeCell('TOP_DBL', [
+      rec(10, 0),
+      rec(18, 6, str('WIRE')),
+      rec(26, 1, u16([0])),
+      rec(27, 5, encodeGdsReal(2)), // centerline [0..1000], abs half-width MUST stay 50!
+      rec(16, 3, xy([[0, 0]])),
+      rec(17, 0),
+    ]),
+  ]);
+  await vm.runInContext('parse', context)(makeFile(buf));
+  const half = vm.runInContext('cells.get("TOP_HALF")', context);
+  const dbl = vm.runInContext('cells.get("TOP_DBL")', context);
+  vm.runInContext('measure', context)(half);
+  vm.runInContext('measure', context)(dbl);
+  assert.deepEqual(Array.from(half.bounds.get('5/0')), [-50, -50, 175, 50]);
+  assert.deepEqual(Array.from(dbl.bounds.get('5/0')), [-50, -50, 1050, 50]);
+
+  // Edge culling: place viewport just inside the stroke overhang (x in [-45, -20]).
+  // Under naive MAG-scaled bounds (half-width 12.5), this would be wrongly culled.
+  const canvas = new context.OffscreenCanvas(25, 100);
+  const ctx = canvas.getContext('2d');
+  vm.runInContext('paint', context)(ctx, half, '5/0', 1, 0, 0, 1, 45, 50, null, 1);
+  const strokes = canvas.calls.filter(c => c.op === 'stroke');
+  assert.equal(strokes.length, 1);
+  assert.ok(Math.abs(strokes[0].lineWidth - 100) < 1e-9);
+});
+
+test('GDS-018: enforces maxElementsPerCell and cumulative traversal budget on nested AREFs', async () => {
+  // Per-cell element limit
+  const manyElems = makeLib(
+    makeCell('TOP', [
+      ...makeRect(1, 0, 0, 0, 10, 10),
+      ...makeRect(1, 0, 20, 0, 30, 10),
+      ...makeRect(1, 0, 40, 0, 50, 10),
+    ])
+  );
+  const h1 = createWorkerHarness();
+  await assert.rejects(
+    () => vm.runInContext('parse', h1.context)(makeFile(manyElems), { maxElementsPerCell: 2 }),
+    /element count/i
+  );
+
+  // Nested AREFs: 1000 x 1000 inside 1000 x 1000 would be 1e12 leaf visits without traversal budget.
+  const adversarial = makeLib([
+    ...makeCell('LEAF', makeRect(1, 0, 0, 0, 10, 10)),
+    ...makeCell('MID', [
+      rec(11, 0),
+      rec(18, 6, str('LEAF')),
+      rec(19, 2, u16([500, 500])),
+      rec(16, 3, xy([[0, 0], [5000, 0], [0, 5000]])),
+      rec(17, 0),
+    ]),
+    ...makeCell('TOP', [
+      rec(11, 0),
+      rec(18, 6, str('MID')),
+      rec(19, 2, u16([500, 500])),
+      rec(16, 3, xy([[0, 0], [5000, 0], [0, 5000]])),
+      rec(17, 0),
+    ]),
+  ]);
+  const h2 = createWorkerHarness();
+  await vm.runInContext('parse', h2.context)(makeFile(adversarial));
+  const root = vm.runInContext('cells.get("TOP")', h2.context);
+  vm.runInContext('measure', h2.context)(root);
+  const canvas = new h2.context.OffscreenCanvas(1000, 1000);
+  const budget = vm.runInContext('createBudget', h2.context)({ maxTraversalVisits: 50, maxRenderShapes: 1000 });
+  const res = vm.runInContext('paint', h2.context)(canvas.getContext('2d'), root, '1/0', 1, 0, 0, 1, 0, 0, null, 1, budget);
+  assert.equal(res.truncated, true);
+  assert.ok(res.visits <= 51);
+});
+
+test('GDS-019: enforces mandatory records, data types, polygon closure, and allows valid zero values', async () => {
+  const invalidCases = [
+    [
+      'missing LAYER on BOUNDARY',
+      makeLib(makeCell('TOP', [
+        rec(8, 0),
+        rec(14, 2, u16([0])),
+        rec(16, 3, xy([[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]])),
+        rec(17, 0),
+      ])),
+    ],
+    [
+      'missing COLROW on AREF',
+      makeLib([
+        ...makeCell('LEAF', makeRect(1, 0, 0, 0, 10, 10)),
+        ...makeCell('TOP', [
+          rec(11, 0),
+          rec(18, 6, str('LEAF')),
+          rec(16, 3, xy([[0, 0], [10, 0], [0, 10]])),
+          rec(17, 0),
+        ]),
+      ]),
+    ],
+    [
+      'missing SNAME on SREF',
+      makeLib([
+        ...makeCell('LEAF', makeRect(1, 0, 0, 0, 10, 10)),
+        ...makeCell('TOP', [
+          rec(10, 0),
+          rec(16, 3, xy([[0, 0]])),
+          rec(17, 0),
+        ]),
+      ]),
+    ],
+    [
+      'invalid data type byte for LAYER',
+      makeLib(makeCell('TOP', [
+        rec(8, 0),
+        rec(13, 3, u16([1])), // wrong data type: 3 instead of 2
+        rec(14, 2, u16([0])),
+        rec(16, 3, xy([[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]])),
+        rec(17, 0),
+      ])),
+    ],
+    [
+      'unclosed BOUNDARY polygon',
+      makeLib(makeCell('TOP', [
+        rec(8, 0),
+        rec(13, 2, u16([1])),
+        rec(14, 2, u16([0])),
+        rec(16, 3, xy([[0, 0], [10, 0], [10, 10], [0, 10]])), // missing closing [0, 0]
+        rec(17, 0),
+      ])),
+    ],
+    [
+      'unclosed BOX polygon',
+      makeLib(makeCell('TOP', [
+        rec(45, 0),
+        rec(13, 2, u16([1])),
+        rec(46, 2, u16([0])),
+        rec(16, 3, xy([[0, 0], [10, 0], [10, 10], [0, 10], [1, 0]])),
+        rec(17, 0),
+      ])),
+    ],
+  ];
+  for (const [label, buf] of invalidCases) {
+    const { context } = createWorkerHarness();
+    await assert.rejects(() => vm.runInContext('parse', context)(makeFile(buf)), Error, label);
+  }
+
+  // Valid zero-valued attributes: LAYER 0, DATATYPE 0, WIDTH 0, ANGLE 0
+  const zeroBuf = makeLib([
+    ...makeCell('ZERO_LEAF', makePath(0, 0, 0, 0, [[0, 0], [100, 0]])),
+    ...makeCell('TOP', [
+      rec(10, 0),
+      rec(18, 6, str('ZERO_LEAF')),
+      rec(26, 1, u16([0])),
+      rec(28, 5, encodeGdsReal(0)),
+      rec(16, 3, xy([[0, 0]])),
+      rec(17, 0),
+    ]),
+  ]);
+  const { context } = createWorkerHarness();
+  await vm.runInContext('parse', context)(makeFile(zeroBuf));
+  const root = vm.runInContext('cells.get("TOP")', context);
+  vm.runInContext('measure', context)(root);
+  assert.deepEqual(Array.from(root.bounds.get('0/0')), [0, 0, 100, 0]);
+});
+
+test('GDS-020: memoized DAG depth validation catches exceeding depth regardless of traversal order', async () => {
+  const sref = name => [rec(10, 0), rec(18, 6, str(name)), rec(16, 3, xy([[0, 0]])), rec(17, 0)];
+  function buildDag(shallowFirst) {
+    const topRefs = shallowFirst
+      ? [...sref('SHARED'), ...sref('D1')] // shallow path (depth 1 -> SHARED) first, then deep path (depth 3 -> SHARED)
+      : [...sref('D1'), ...sref('SHARED')]; // deep path first
+    return makeLib([
+      ...makeCell('LEAF', makeRect(1, 0, 0, 0, 10, 10)),
+      ...makeCell('SHARED', sref('LEAF')), // subtree depth = 1
+      ...makeCell('D2', sref('SHARED')),   // subtree depth = 2
+      ...makeCell('D1', sref('D2')),       // subtree depth = 3
+      ...makeCell('TOP', topRefs),         // max path depth = 4 (TOP->D1->D2->SHARED->LEAF)
+    ]);
+  }
+  for (const shallowFirst of [true, false]) {
+    const { context } = createWorkerHarness();
+    await vm.runInContext('parse', context)(makeFile(buildDag(shallowFirst)));
+    const root = vm.runInContext('cells.get("TOP")', context);
+    assert.throws(
+      () => vm.runInContext('measure', context)(root, 0, 3),
+      /maximum depth/i,
+      shallowFirst ? 'shallowFirst' : 'deepFirst'
+    );
+  }
+});
+
+test('GDS-009: stack preset JSON files use named layer objects and build() emits named rows', async () => {
+  const gf = JSON.parse(fs.readFileSync(path.join(rootDir, 'assets', 'example-stack.json'), 'utf8'));
+  const sky = JSON.parse(fs.readFileSync(path.join(rootDir, 'assets', 'sky130-stack.json'), 'utf8'));
+  for (const preset of [gf, sky]) {
+    assert.ok(Array.isArray(preset) && preset.length > 0);
+    for (const entry of preset) {
+      assert.equal(typeof entry, 'object');
+      assert.equal(typeof entry.layer, 'number');
+      assert.equal(typeof entry.datatype, 'number');
+      assert.equal(typeof entry.name, 'string');
+      assert.equal(typeof entry.role, 'string');
+    }
+  }
+  const { context, posted } = createWorkerHarness();
+  context.presets = [gf, sky];
+  const buf = makeLib(makeCell('TOP', makeRect(1, 0, 0, 0, 100, 100)));
+  await vm.runInContext('build', context)(makeFile(buf));
+  const done = posted.at(-1);
+  assert.equal(done.rows.length, 1);
+  assert.deepEqual({ ...done.rows[0] }, { layer: 1, datatype: 0, name: '1/0', role: 'top', enabled: true });
+  assert.equal(done.truncated, false);
+});
+
+test('prisms.js centralizes GPU buffer accounting across resident, region, full, bin, and static buffers', () => {
+  const prismsCode = fs.readFileSync(path.join(rootDir, 'assets', 'prisms.js'), 'utf8');
+  let lostHandler = null;
+  let boundTarget = null;
+  const mockGl = {
+    VERTEX_SHADER: 1, FRAGMENT_SHADER: 2, COMPILE_STATUS: 3, LINK_STATUS: 4,
+    ARRAY_BUFFER: 5, ELEMENT_ARRAY_BUFFER: 6, STATIC_DRAW: 7, STREAM_DRAW: 8,
+    FLOAT: 9, DEPTH_TEST: 10, CULL_FACE: 11, COLOR_BUFFER_BIT: 12, DEPTH_BUFFER_BIT: 13,
+    TRIANGLES: 14, UNSIGNED_BYTE: 15, OUT_OF_MEMORY: 0x0505, NO_ERROR: 0,
+    createProgram: () => ({}), createShader: () => ({}), shaderSource() {}, compileShader() {},
+    getShaderParameter: () => true, getShaderInfoLog: () => '', attachShader() {}, deleteShader() {},
+    linkProgram() {}, getProgramParameter: () => true, getProgramInfoLog: () => '', useProgram() {},
+    getUniformLocation: () => ({}), createBuffer: () => ({}), deleteBuffer() {},
+    bindBuffer() {}, bufferData() {}, enableVertexAttribArray() {}, vertexAttribPointer() {},
+    vertexAttribDivisor() {}, enable() {}, disable() {}, viewport() {}, clear() {},
+    colorMask() {}, uniform1i() {}, uniform1f() {}, uniform2f() {}, uniform3f() {},
+    uniform3fv() {}, uniform4f() {}, uniform4fv() {}, drawElementsInstanced() {}, drawArrays() {},
+    isContextLost: () => false, getError: () => 0,
+  };
+  const canvas = {
+    width: 100, height: 100,
+    getContext: () => mockGl,
+    addEventListener(type, fn) { if (type === 'webglcontextlost') lostHandler = fn; },
+  };
+  const ctx2d = { save() {}, restore() {}, drawImage() {} };
+  const sandbox = {
+    navigator: { deviceMemory: 4 },
+    document: { createElement: () => canvas },
+    Float32Array, Uint8Array, Map, Math, Number, Error,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(prismsCode, sandbox, { filename: 'assets/prisms.js' });
+  const prisms = vm.runInContext('createPrisms()', sandbox);
+  const initial = prisms.getMemoryStats();
+  assert.equal(initial.staticBytes, 36);
+  assert.equal(initial.budgetBytes, 256 * 1024 * 1024);
+
+  const view = { w: 100, h: 100, width: 100, height: 100, x: 0, y: 0, c: 1, s: 0, t: 1, u: 0, scale: 1, lightX: 0, lightY: 0, stack: [], zoom: 1, cssScale: 1, lite: false, zooming: false, solo: -1, gap: 0, occlusion: 0 };
+  const finish = { lightLeft: [1, 1, 1], lightRight: [1, 1, 1] };
+  const layer = { index: 0, thickness: 1, tint: [1, 1, 1] };
+  prisms.prewarmLayer(layer, new Float32Array(40)); // 160 bytes
+  prisms.draw(ctx2d, view, [
+    { layer, z: 0, data: new Float32Array(20), residentBins: [0, 20], opacity: 1 }, // 80 bytes
+    { layer, z: 0, data: new Float32Array(12), region: {}, opacity: 1 }, // 48 bytes
+  ], finish);
+  const after = prisms.getMemoryStats();
+  assert.equal(after.fullLayerBytes, 160);
+  assert.equal(after.residentBytes, 80);
+  assert.equal(after.regionBytes, 48);
+  assert.equal(after.totalBytes, 36 + 160 + 80 + 48);
+
+  prisms.releaseRegions();
+  assert.equal(prisms.getMemoryStats().regionBytes, 0);
+
+  assert.ok(lostHandler);
+  lostHandler({ preventDefault() { boundTarget = true; } });
+  assert.equal(boundTarget, true);
+  assert.equal(prisms.getMemoryStats().fullLayerBytes, 0);
+  assert.equal(prisms.getMemoryStats().residentBytes, 0);
+});
+
+test('coords.wasm matches documented SHA-256 and decodes negative coordinates accurately', async () => {
+  const crypto = await import('node:crypto');
+  const hash = crypto.createHash('sha256').update(wasmBytes).digest('hex');
+  assert.equal(hash, 'fb4801612622fbd508d085680d786617459844c80ceb9a7f236237fe39c2ce97');
+  const wasm = await WebAssembly.instantiate(wasmBytes);
+  const { memory, xy } = wasm.instance.exports;
+  const view = new DataView(memory.buffer);
+  view.setInt32(0, -123456, false);
+  view.setInt32(4, 7890, false);
+  view.setInt32(8, 500, false);
+  view.setInt32(12, -42, false);
+  const bbox = xy(0, 16);
+  assert.deepEqual(bbox, [-123456, -42, 500, 7890]);
+  assert.equal(view.getInt32(0, true), -123456);
+  assert.equal(view.getInt32(4, true), 7890);
+});
+

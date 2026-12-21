@@ -123,20 +123,39 @@ function createPrisms() {
   gl.enableVertexAttribArray(0);
   gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 0, 0);
   gl.vertexAttribDivisor(0, 1);
-  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
-  // Index order is reversed in screen Y. Only outward faces are drawn.
-  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint8Array([
+  const indexBuffer = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indexBuffer);
+  const indexData = new Uint8Array([
     4,6,5, 5,6,7, 0,1,2, 1,3,2, 0,4,1, 1,4,5,
     2,3,6, 3,7,6, 0,2,4, 2,6,4, 1,5,3, 3,5,7
-  ]), gl.STATIC_DRAW);
+  ]);
+  // Index order is reversed in screen Y. Only outward faces are drawn.
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indexData, gl.STATIC_DRAW);
   gl.enable(gl.DEPTH_TEST);
   gl.enable(gl.CULL_FACE);
 
-  // Full-detail layer VBOs with LRU per-bin fallback buffers. JS copies are freed right after upload.
+  // Centralized accounting across ALL application-managed GPU buffer allocations.
   const fullLayerBuffers = new Map();
-  let fullLayerBytes = 0;
   const buffers = new Map();
-  let bytes = 0;
+  const residentBuffers = new Map();
+  const regionBuffers = new Map();
+  const gpuAccounting = {
+    fullLayerBytes: 0,
+    binBytes: 0,
+    residentBytes: 0,
+    regionBytes: 0,
+    staticBytes: indexData.byteLength,
+    peakBytes: indexData.byteLength,
+    evictions: 0,
+    oomRejections: 0,
+    totalBytes() {
+      return this.fullLayerBytes + this.binBytes + this.residentBytes + this.regionBytes + this.staticBytes;
+    },
+    recordPeak() {
+      const total = this.totalBytes();
+      if (total > this.peakBytes) this.peakBytes = total;
+    },
+  };
   let frameEpoch = 0;
   // Adaptive GPU buffer budgets based on reported device memory (conservative
   // defaults for integrated graphics and memory-constrained systems).
@@ -146,6 +165,30 @@ function createPrisms() {
 
   let warmedW = -1, warmedH = -1;
 
+  function evictBins(neededBytes = 0, allowCurrentEpoch = false) {
+    if (!buffers.size) return;
+    for (const [bin, entry] of buffers) {
+      if (gpuAccounting.totalBytes() + neededBytes <= maxGpuBytes) break;
+      if (!allowCurrentEpoch && entry.used === frameEpoch) continue;
+      gl.deleteBuffer(entry.buffer);
+      buffers.delete(bin);
+      gpuAccounting.binBytes -= entry.bytes;
+      gpuAccounting.evictions++;
+    }
+  }
+
+  function uploadBufferChecked(data, usage = gl.STATIC_DRAW) {
+    const buffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, data, usage);
+    if (gl.getError && gl.getError() === gl.OUT_OF_MEMORY) {
+      gl.deleteBuffer(buffer);
+      gpuAccounting.oomRejections++;
+      return null;
+    }
+    return buffer;
+  }
+
   function ensureFullLayer(layer, fullData) {
     const cached = fullLayerBuffers.get(layer);
     if (cached) {
@@ -153,16 +196,15 @@ function createPrisms() {
       return cached.buffer;
     }
     if (!fullData?.byteLength || fullData.byteLength > maxLayerBufferBytes) return null;
-    if (fullLayerBytes + bytes + fullData.byteLength > maxGpuBytes) return null;
-    const buffer = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
-    gl.bufferData(gl.ARRAY_BUFFER, fullData, gl.STATIC_DRAW);
-    if (gl.getError && gl.getError() === gl.OUT_OF_MEMORY) {
-      gl.deleteBuffer(buffer);
-      return null;
+    if (gpuAccounting.totalBytes() + fullData.byteLength > maxGpuBytes) {
+      evictBins(fullData.byteLength, false);
     }
+    if (gpuAccounting.totalBytes() + fullData.byteLength > maxGpuBytes) return null;
+    const buffer = uploadBufferChecked(fullData, gl.STATIC_DRAW);
+    if (!buffer) return null;
     fullLayerBuffers.set(layer, { buffer, bytes: fullData.byteLength, used: frameEpoch });
-    fullLayerBytes += fullData.byteLength;
+    gpuAccounting.fullLayerBytes += fullData.byteLength;
+    gpuAccounting.recordPeak();
     return buffer;
   }
 
@@ -178,7 +220,14 @@ function createPrisms() {
     if (!fullLayerBuffers.size) return;
     for (const entry of fullLayerBuffers.values()) gl.deleteBuffer(entry.buffer);
     fullLayerBuffers.clear();
-    fullLayerBytes = 0;
+    gpuAccounting.fullLayerBytes = 0;
+  }
+
+  function releaseResident() {
+    if (!residentBuffers.size) return;
+    for (const entry of residentBuffers.values()) gl.deleteBuffer(entry.buffer);
+    residentBuffers.clear();
+    gpuAccounting.residentBytes = 0;
   }
 
   // Pre-allocate the WebGL2 framebuffer and compile driver pipeline state
@@ -199,6 +248,8 @@ function createPrisms() {
       planeData[2] = planeW = 1;
       planeData[3] = planeH = 1;
       gl.bufferData(gl.ARRAY_BUFFER, planeData, gl.STATIC_DRAW);
+      gpuAccounting.staticBytes = indexData.byteLength + planeData.byteLength;
+      gpuAccounting.recordPeak();
     }
     gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 0, 0);
     gl.uniform4f(uniforms.clipBox, -1, -1, 2, 2);
@@ -222,52 +273,124 @@ function createPrisms() {
     if (entry) {
       buffers.delete(bin);
       entry.used = frameEpoch;
+      buffers.set(bin, entry);
+      gl.bindBuffer(gl.ARRAY_BUFFER, entry.buffer);
     } else {
-      const buffer = gl.createBuffer();
-      gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
-      gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+      if (gpuAccounting.totalBytes() + data.byteLength > maxGpuBytes) {
+        evictBins(data.byteLength, false);
+      }
+      const buffer = uploadBufferChecked(data, gl.STATIC_DRAW);
+      if (!buffer) return false;
       entry = { buffer, bytes: data.byteLength, used: frameEpoch };
-      bytes += entry.bytes;
+      gpuAccounting.binBytes += entry.bytes;
+      gpuAccounting.recordPeak();
+      buffers.set(bin, entry);
     }
-    buffers.set(bin, entry);
-    gl.bindBuffer(gl.ARRAY_BUFFER, entry.buffer);
     gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 0, 0);
+    return true;
   }
 
   // Resident preview buffers are uploaded once per layer so Performance mode
   // never copies or re-uploads millions of rectangles during zoom gestures.
-  const residentBuffers = new Map();
   function bindResident(layer, data) {
-    let buffer = residentBuffers.get(layer);
-    if (!buffer) {
-      buffer = gl.createBuffer();
-      gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
-      gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
-      residentBuffers.set(layer, buffer);
+    let entry = residentBuffers.get(layer);
+    if (!entry || entry.bytes !== data.byteLength) {
+      if (entry) {
+        gl.deleteBuffer(entry.buffer);
+        residentBuffers.delete(layer);
+        gpuAccounting.residentBytes -= entry.bytes;
+      }
+      if (gpuAccounting.totalBytes() + data.byteLength > maxGpuBytes) {
+        evictBins(data.byteLength, false);
+      }
+      const buffer = uploadBufferChecked(data, gl.STATIC_DRAW);
+      if (!buffer) return false;
+      entry = { buffer, bytes: data.byteLength };
+      residentBuffers.set(layer, entry);
+      gpuAccounting.residentBytes += entry.bytes;
+      gpuAccounting.recordPeak();
     } else {
-      gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+      gl.bindBuffer(gl.ARRAY_BUFFER, entry.buffer);
     }
+    return true;
   }
 
   // Cached GPU buffers for worker-rendered viewport meshes. Released when the
   // snapshot is replaced or cleared.
-  const regionBuffers = new Map();
   function bindRegion(region, data) {
-    let buffer = regionBuffers.get(region);
-    if (!buffer) {
-      buffer = gl.createBuffer();
-      gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
-      gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
-      regionBuffers.set(region, buffer);
+    let entry = regionBuffers.get(region);
+    if (!entry || entry.bytes !== data.byteLength) {
+      if (entry) {
+        gl.deleteBuffer(entry.buffer);
+        regionBuffers.delete(region);
+        gpuAccounting.regionBytes -= entry.bytes;
+      }
+      if (gpuAccounting.totalBytes() + data.byteLength > maxGpuBytes) {
+        evictBins(data.byteLength, false);
+      }
+      const buffer = uploadBufferChecked(data, gl.STATIC_DRAW);
+      if (!buffer) return false;
+      entry = { buffer, bytes: data.byteLength };
+      regionBuffers.set(region, entry);
+      gpuAccounting.regionBytes += entry.bytes;
+      gpuAccounting.recordPeak();
     } else {
-      gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+      gl.bindBuffer(gl.ARRAY_BUFFER, entry.buffer);
     }
     gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 0, 0);
+    return true;
   }
 
   function releaseRegions() {
-    for (const buffer of regionBuffers.values()) gl.deleteBuffer(buffer);
+    for (const entry of regionBuffers.values()) gl.deleteBuffer(entry.buffer);
     regionBuffers.clear();
+    gpuAccounting.regionBytes = 0;
+  }
+
+  function resetTrackingOnContextLoss() {
+    fullLayerBuffers.clear();
+    buffers.clear();
+    residentBuffers.clear();
+    regionBuffers.clear();
+    gpuAccounting.fullLayerBytes = 0;
+    gpuAccounting.binBytes = 0;
+    gpuAccounting.residentBytes = 0;
+    gpuAccounting.regionBytes = 0;
+    planeW = planeH = warmedW = warmedH = -1;
+  }
+
+  target.addEventListener('webglcontextlost', e => {
+    e.preventDefault();
+    resetTrackingOnContextLoss();
+  });
+
+  function releaseAll() {
+    if (!gl.isContextLost()) {
+      releaseFull();
+      releaseResident();
+      releaseRegions();
+      for (const entry of buffers.values()) gl.deleteBuffer(entry.buffer);
+      buffers.clear();
+      gpuAccounting.binBytes = 0;
+    } else {
+      resetTrackingOnContextLoss();
+    }
+  }
+
+  function getMemoryStats() {
+    return {
+      fullLayerBytes: gpuAccounting.fullLayerBytes,
+      binBytes: gpuAccounting.binBytes,
+      residentBytes: gpuAccounting.residentBytes,
+      regionBytes: gpuAccounting.regionBytes,
+      staticBytes: gpuAccounting.staticBytes,
+      totalBytes: gpuAccounting.totalBytes(),
+      peakBytes: gpuAccounting.peakBytes,
+      budgetBytes: maxGpuBytes,
+      maxLayerBufferBytes,
+      evictions: gpuAccounting.evictions,
+      oomRejections: gpuAccounting.oomRejections,
+    };
   }
 
   const fullClip = new Float32Array([-1, -1, 1441, 1441]);
@@ -360,17 +483,17 @@ function createPrisms() {
           continue;
         }
         if (!data) continue;
-        // Fallback for ultra-huge single layers (>96 MiB): draw via LRU bin buffers.
+        // Fallback for ultra-huge single layers: draw via LRU bin buffers.
         for (let i = 0; i < fullRanges.length; i += 2) {
           const begin = fullRanges[i], end = fullRanges[i + 1];
           const key = layer.index + ':' + begin + ':' + end;
-          bindBin(key, data.subarray(begin, end));
+          if (!bindBin(key, data.subarray(begin, end))) continue;
           gl.drawElementsInstanced(gl.TRIANGLES, indexCount, gl.UNSIGNED_BYTE, 0, (end - begin) / 4);
         }
         continue;
       }
       if (residentBins) {
-        bindResident(layer, data);
+        if (!bindResident(layer, data)) continue;
         for (let i = 0; i < residentBins.length; i += 2) {
           const begin = residentBins[i], end = residentBins[i + 1];
           gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 0, begin * 4);
@@ -379,9 +502,9 @@ function createPrisms() {
         continue;
       }
       if (bin) {
-        bindBin(bin, data);
+        if (!bindBin(bin, data)) continue;
       } else if (region) {
-        bindRegion(region, data);
+        if (!bindRegion(region, data)) continue;
       } else {
         gl.bindBuffer(gl.ARRAY_BUFFER, rects);
         gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 0, 0);
@@ -404,13 +527,14 @@ function createPrisms() {
     gl.bindBuffer(gl.ARRAY_BUFFER, rects);
     gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 0, 0);
     if (v.lite) releaseFull();
-    if (buffers.size && (v.lite || fullLayerBytes + bytes > maxGpuBytes)) {
+    if (buffers.size && (v.lite || gpuAccounting.totalBytes() > maxGpuBytes)) {
       for (const [bin, entry] of buffers) {
-        if (!v.lite && fullLayerBytes + bytes <= maxGpuBytes) break;
+        if (!v.lite && gpuAccounting.totalBytes() <= maxGpuBytes) break;
         if (!v.lite && entry.used === frameEpoch) continue;
         gl.deleteBuffer(entry.buffer);
         buffers.delete(bin);
-        bytes -= entry.bytes;
+        gpuAccounting.binBytes -= entry.bytes;
+        gpuAccounting.evictions++;
       }
     }
     ctx.save();
@@ -434,5 +558,5 @@ function createPrisms() {
     ctx.restore();
     return true;
   }
-  return { draw, releaseRegions, prewarmLayer, releaseFull, warmup };
+  return { draw, releaseRegions, releaseResident, releaseFull, releaseAll, prewarmLayer, warmup, getMemoryStats };
 }

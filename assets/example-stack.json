@@ -1,7 +1,12 @@
 [
-  [22,0,"Active","active"], [30,0,"Poly","poly"],
-  [33,0,"Contact","contact"], [34,0,"Metal 1","lower"],
-  [35,0,"Via 1","via"], [36,0,"Metal 2","metal"],
-  [38,0,"Via 2","via"], [42,0,"Metal 3","upper"],
-  [40,0,"Via 3","via"], [46,0,"Metal 4","top"]
+  { "layer": 22, "datatype": 0, "name": "Active", "role": "active" },
+  { "layer": 30, "datatype": 0, "name": "Poly", "role": "poly" },
+  { "layer": 33, "datatype": 0, "name": "Contact", "role": "contact" },
+  { "layer": 34, "datatype": 0, "name": "Metal 1", "role": "lower" },
+  { "layer": 35, "datatype": 0, "name": "Via 1", "role": "via" },
+  { "layer": 36, "datatype": 0, "name": "Metal 2", "role": "metal" },
+  { "layer": 38, "datatype": 0, "name": "Via 2", "role": "via" },
+  { "layer": 42, "datatype": 0, "name": "Metal 3", "role": "upper" },
+  { "layer": 40, "datatype": 0, "name": "Via 3", "role": "via" },
+  { "layer": 46, "datatype": 0, "name": "Metal 4", "role": "top" }
 ]

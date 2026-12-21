@@ -19,7 +19,7 @@
   <small id="quality" title="The canvas stays interactive while full-resolution layer textures are prepared locally."></small>
   <button id="edit" hidden>Layer map</button>
   <button class="primary" id="open"><svg viewBox="0 0 20 20"><path d="M10 13V2m-5 5 5-5 5 5M3 12v5h14v-5" stroke="currentColor" stroke-width="1.8" fill="none"/></svg>Import GDS</button>
-  <input hidden id="input" type="file" accept=".gds,.gdsii,.gds2,.str,.strm,.stream,.gz,.oas,.oasis">
+  <input hidden id="input" type="file" accept=".gds,.gdsii,.gds2,.str,.strm,.stream,.gz">
 </header>
 <main>
   <div id="welcome">
@@ -27,7 +27,6 @@
       <strong>Drop GDS file here</strong>
       <span>or click to select</span>
     </button>
-    <button id="demo" hidden>View sample chip <span aria-hidden="true">→</span></button>
   </div>
   <iframe title="Interactive 3D chip layout" allowfullscreen hidden></iframe>
   <div id="drop" hidden>Drop to open layout</div>

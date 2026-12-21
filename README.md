@@ -44,10 +44,30 @@ This repository ships the **browser-only** Express/WebAssembly edition (`server.
 
 ## Layer stack presets
 
-- **GF180** (`assets/example-stack.json`): Automatically suggested when its core layer/datatype pairs are present (also includes Via 4 `41/0` and Metal 5 `81/0` when present).
-- **SKY130** (`assets/sky130-stack.json`): Automatically suggested when diffusion, poly, local interconnect, mcon, Metal 1, Via 1, and Metal 2 pairs are present.
+- **GF180** (`assets/example-stack.json`): Named layer objects (`{ layer, datatype, name, role }`) suggested when its core layer/datatype pairs are present (also includes Via 4 `41/0` and Metal 5 `81/0` when present).
+- **SKY130** (`assets/sky130-stack.json`): Named layer objects suggested when diffusion, poly, local interconnect, mcon, Metal 1, Via 1, and Metal 2 pairs are present.
 - Other processes default to numeric layer/datatype order and can be reordered, renamed, toggled, or reassigned materials in **Layer map**.
 
 ## WebAssembly coordinate decoder
 
 `assets/coords.wat` is the source for `assets/coords.wasm`. It converts big-endian signed 32-bit `XY` record coordinates in place and returns each record's integer bounding box.
+
+- **Verified binary SHA-256** (`assets/coords.wasm`): `fb4801612622fbd508d085680d786617459844c80ceb9a7f236237fe39c2ce97`
+- **Reproducible compilation**:
+  ```bash
+  # Using wasmtime (Python)
+  python3 -c "from wasmtime import wat2wasm; open('assets/coords.wasm','wb').write(wat2wasm(open('assets/coords.wat').read()))"
+  # Or using wabt
+  wat2wasm assets/coords.wat -o assets/coords.wasm
+  # Verify output hash
+  sha256sum assets/coords.wasm
+  ```
+
+## Safety & integrity guarantees
+
+- **Absolute `PATH` width bounds (`GDS-017`)**: Magnification-dependent core bounds and magnification-invariant absolute half-widths are tracked and propagated separately through the entire hierarchy and spatial culling grids (including conservative `√2` padding for rotated square caps).
+- **Bounded traversal & allocations (`GDS-018`)**: Per-cell element limits (`maxElementsPerCell`), cumulative render traversal visit limits (`maxTraversalVisits`), and render shape limits (`maxRenderShapes`) are enforced with explicit truncation warnings.
+- **Strict record validation (`GDS-019`)**: GDSII record data-type bytes, zero-payload records, mandatory `LAYER`/`SNAME`/`COLROW`/`XY` presence, valid zero-valued attributes, and `BOUNDARY`/`BOX` polygon closure are validated explicitly.
+- **Exact DAG depth checking (`GDS-020`)**: `measure()` memoizes maximum descendant subtree depth so shared-cell DAGs enforce the hierarchy depth limit identically regardless of traversal order.
+- **Centralized GPU buffer accounting**: `assets/prisms.js` tracks full-layer, LRU bin, resident preview, region mesh, and static index/plane buffers under a unified budget with eviction, OOM checks, and `webglcontextlost` cleanup.
+

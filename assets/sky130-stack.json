@@ -1,9 +1,16 @@
 [
-  [65,20,"Active","active"], [66,20,"Poly","poly"],
-  [66,44,"LI contact","contact"], [67,20,"Local","lower"],
-  [67,44,"Contact","contact"], [68,20,"Metal 1","lower"],
-  [68,44,"Via 1","via"], [69,20,"Metal 2","metal"],
-  [69,44,"Via 2","via"], [70,20,"Metal 3","metal"],
-  [70,44,"Via 3","via"], [71,20,"Metal 4","upper"],
-  [71,44,"Via 4","via"], [72,20,"Metal 5","top"]
+  { "layer": 65, "datatype": 20, "name": "Active", "role": "active" },
+  { "layer": 66, "datatype": 20, "name": "Poly", "role": "poly" },
+  { "layer": 66, "datatype": 44, "name": "LI contact", "role": "contact" },
+  { "layer": 67, "datatype": 20, "name": "Local", "role": "lower" },
+  { "layer": 67, "datatype": 44, "name": "Contact", "role": "contact" },
+  { "layer": 68, "datatype": 20, "name": "Metal 1", "role": "lower" },
+  { "layer": 68, "datatype": 44, "name": "Via 1", "role": "via" },
+  { "layer": 69, "datatype": 20, "name": "Metal 2", "role": "metal" },
+  { "layer": 69, "datatype": 44, "name": "Via 2", "role": "via" },
+  { "layer": 70, "datatype": 20, "name": "Metal 3", "role": "metal" },
+  { "layer": 70, "datatype": 44, "name": "Via 3", "role": "via" },
+  { "layer": 71, "datatype": 20, "name": "Metal 4", "role": "upper" },
+  { "layer": 71, "datatype": 44, "name": "Via 4", "role": "via" },
+  { "layer": 72, "datatype": 20, "name": "Metal 5", "role": "top" }
 ]
